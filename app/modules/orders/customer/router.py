@@ -371,7 +371,7 @@ async def create_order(
     _sender_email_addr = (new_order.sender_email or "").strip()
     if _sender_email_addr:
         import asyncio as _asyncio
-        from app.core.email import send_order_confirmation_email as _send_order_confirm
+        from app.core.email import hub_info as _hub_info, send_order_confirmation_email as _send_order_confirm
         from app.core.config import settings as _settings
 
         _eta_str = None
@@ -390,6 +390,10 @@ async def create_order(
                 delivery_fee=new_order.delivery_fee,
                 estimated_window_end=_eta_str,
                 frontend_url=_settings.FRONTEND_URL,
+                origin_hub=_hub_info(origin_hub),
+                destination_hub=_hub_info(dest_hub),
+                receiver_name=new_order.receiver_name,
+                receiver_phone=new_order.receiver_phone,
             )
         )
 

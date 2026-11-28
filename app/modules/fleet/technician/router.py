@@ -31,6 +31,7 @@ from app.modules.missions.models import Mission, MissionStatus, HandlingStatus, 
 from app.modules.missions.schemas import OrderProofImageCreate, build_order_proof_image_entry
 from app.shared.image_storage import normalize_and_store_image
 from app.core.config import settings
+from app.core.email import hub_info as _email_hub_info
 from app.shared.notification_payload import make_payload
 
 router = APIRouter(prefix="/technician/fleet", tags=["Fleet"])
@@ -821,6 +822,8 @@ async def confirm_arrival(
                                 order_id=order_obj.id,
                                 incident_detail=incident_detail,
                                 role="sender",
+                                hub=_email_hub_info(hub),
+                                frontend_url=settings.FRONTEND_URL,
                             ),
                         ))
                     if order_obj.receiver_email:
@@ -832,6 +835,8 @@ async def confirm_arrival(
                                 order_id=order_obj.id,
                                 incident_detail=incident_detail,
                                 role="receiver",
+                                hub=_email_hub_info(hub),
+                                frontend_url=settings.FRONTEND_URL,
                             ),
                         ))
 
@@ -919,7 +924,29 @@ async def confirm_arrival(
                             origin_hub=orig_hub_comp,
                             dest_hub=hub,
                         )
-                        # Xử lý thêm cho các đơn gộp EXPRESS khác (nếu có) trong route_override
+                        if late_comp_result and float(late_comp_result.get("total_refund_amount") or 0) > 0 and order_obj.customer_id:
+                            from app.modules.auth.models import Account as _CompAcc
+                            _comp_acc = await db.get(_CompAcc, str(order_obj.customer_id))
+                            _comp_mail = (_comp_acc.email if _comp_acc and _comp_acc.email else None) or (order_obj.sender_email or "").strip() or None
+                            if _comp_mail:
+                                from app.core.email import send_refund_email as _send_comp_email
+                                pending_bg_emails.append((
+                                    _send_comp_email,
+                                    dict(
+                                        to_email=_comp_mail,
+                                        order_id=order_obj.id,
+                                        refund_amount=float(late_comp_result["total_refund_amount"]),
+                                        refund_reason=late_comp_result.get("refund_reason") or "Late delivery compensation",
+                                        refund_type="SLA_COMPENSATION",
+                                        original_amount=order_obj.delivery_fee,
+                                        origin_hub=_email_hub_info(orig_hub_comp),
+                                        destination_hub=_email_hub_info(hub),
+                                        late_minutes=late_comp_result.get("late_minutes"),
+                                        reason_code="WEATHER" if str(late_comp_result.get("reason_type")).upper() == "WEATHER_SAFETY" else "OPERATOR",
+                                        weather=late_comp_result.get("weather_evidence"),
+                                        frontend_url=settings.FRONTEND_URL,
+                                    ),
+                                ))                        # Xử lý thêm cho các đơn gộp EXPRESS khác (nếu có) trong route_override
                         ro_meta = extract_mission_override_and_compensation(mission).get("route_override") or {}
                         extra_exp_ids = [
                             str(eid) for eid in (ro_meta.get("affected_express_order_ids") or [])
@@ -953,6 +980,10 @@ async def confirm_arrival(
                                 order_id=order_obj.id,
                                 hub_name=hub_name,
                                 frontend_url=settings.FRONTEND_URL,
+                                hub=_email_hub_info(hub),
+                                arrived_at=now.strftime('%H:%M %d/%m/%Y'),
+                                receiver_name=order_obj.receiver_name,
+                                receiver_phone=order_obj.receiver_phone,
                             ),
                         ))
 
@@ -3184,6 +3215,25 @@ async def dispatch_drone(
 
     await db.commit()
 
+    # Email "Đang giao" cho người nhận khi drone cất cánh chặng đầu (kèm Hub đích + ETA)
+    if next_leg.sequence_no == 1 and mission.order_id:
+        try:
+            _tx_order = await db.get(OrderModel, mission.order_id)
+            if _tx_order and _tx_order.receiver_email:
+                import asyncio as _tx_asyncio
+                from app.core.email import hub_info as _tx_hub_info, send_delivery_email as _tx_send
+                from app.core.config import settings as _tx_settings
+                _tx_origin = await db.get(HubModel, _tx_order.origin_hub_id) if _tx_order.origin_hub_id else None
+                _tx_dest = await db.get(HubModel, _tx_order.destination_hub_id) if _tx_order.destination_hub_id else None
+                _tx_eta = _tx_order.estimated_window_end.strftime("%H:%M %d/%m/%Y") if _tx_order.estimated_window_end else None
+                _tx_asyncio.create_task(_tx_send(
+                    to_email=_tx_order.receiver_email, order_id=_tx_order.id, mission_code=str(mission.id),
+                    frontend_url=_tx_settings.FRONTEND_URL, destination_hub=_tx_hub_info(_tx_dest),
+                    origin_hub=_tx_hub_info(_tx_origin), eta=_tx_eta,
+                    receiver_name=_tx_order.receiver_name, receiver_phone=_tx_order.receiver_phone,
+                ))
+        except Exception as _tx_err:
+            print(f"[EMAIL] Failed to queue in-transit email: {_tx_err}")
     # Spawn background task giả lập drone bay theo leg vừa dispatch
     try:
         from app.shared.drone_simulator import simulate_mission_flight

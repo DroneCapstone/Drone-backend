@@ -1204,13 +1204,17 @@ async def cancel_order(
 
     # Gửi email thông báo huỷ ở nền sau khi commit
     if order.receiver_email:
-        from app.core.email import send_delivery_email
+        from app.core.email import hub_info as _hub_info, send_order_cancelled_email
+        from app.modules.system.models import Hub as _CancelHub
+        _dest_hub = await db.get(_CancelHub, order.destination_hub_id) if order.destination_hub_id else None
         background_tasks.add_task(
-            send_delivery_email,
+            send_order_cancelled_email,
             to_email=order.receiver_email,
             order_id=order_id,
-            mission_code=None,
+            reason=order.cancellation_reason,
+            refunded=bool(order.payment_status and str(getattr(order.payment_status, 'value', order.payment_status)).upper() in ('PAID', 'REFUNDED')),
             frontend_url=settings.FRONTEND_URL,
+            destination_hub=_hub_info(_dest_hub),
         )
     else:
         print(f"[EMAIL] Order {order_id} không có receiver_email, bỏ qua")

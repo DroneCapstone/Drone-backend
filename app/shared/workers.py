@@ -443,7 +443,7 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
                 try:
                     from app.modules.missions.models import Order as _Order
                     from app.modules.system.models import Hub as _Hub
-                    from app.core.email import send_hub_arrival_email
+                    from app.core.email import hub_info as _hub_info, send_hub_arrival_email
                     from app.core.config import settings as _settings
                     _ord = await db.get(_Order, mission.order_id)
                     if _ord and _ord.receiver_email:
@@ -453,6 +453,11 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
                             order_id=_ord.id,
                             hub_name=_hub.name if _hub else None,
                             frontend_url=_settings.FRONTEND_URL,
+                            hub=_hub_info(_hub),
+                            arrived_at=arrived_at.strftime('%H:%M %d/%m/%Y'),
+                            reminder=True,
+                            receiver_name=_ord.receiver_name,
+                            receiver_phone=_ord.receiver_phone,
                         )
                 except Exception as _e:
                     print(f"[PICKUP_REMINDER] Failed to email recipient: {_e}")

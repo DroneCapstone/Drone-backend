@@ -267,6 +267,11 @@ async def _notify_customer_payment_confirmed(db: AsyncSession, order: Order, pai
             import asyncio as _ao
             from app.core.email import send_payment_confirmation_email as _send_pay_email
             from app.core.config import settings as _s
+            from app.core.email import hub_info as _email_hub_info
+            from app.modules.system.models import Hub as _EmailHub
+            from app.shared.workers import _compute_handover_deadline
+            _email_origin = await db.get(_EmailHub, int(order.origin_hub_id)) if order.origin_hub_id else None
+            _deadline = _compute_handover_deadline(order)
             _asyncio_task = _ao.create_task(
                 _send_pay_email(
                     to_email=_sender_email,
@@ -274,6 +279,8 @@ async def _notify_customer_payment_confirmed(db: AsyncSession, order: Order, pai
                     amount=order.delivery_fee,
                     paid_at=time_str,
                     frontend_url=_s.FRONTEND_URL,
+                    origin_hub=_email_hub_info(_email_origin),
+                    handover_deadline=_deadline.strftime('%H:%M %d/%m/%Y') if _deadline else None,
                 )
             )
             del _asyncio_task  # Không cần await
@@ -565,13 +572,19 @@ async def send_refund_confirmation_email(
     if not email_addr:
         print(f"[REFUND] Order {order.id} has no sender email, skipping refund email")
         return
-    from app.core.email import send_refund_email
+    from app.core.email import hub_info, send_refund_email
+    from app.modules.system.models import Hub
+    origin_hub = await db.get(Hub, int(order.origin_hub_id)) if order.origin_hub_id else None
+    dest_hub = await db.get(Hub, int(order.destination_hub_id)) if order.destination_hub_id else None
     background_tasks.add_task(
         send_refund_email,
         to_email=email_addr,
         order_id=order.id,
         refund_amount=refund_amount,
         refund_reason=reason,
+        origin_hub=hub_info(origin_hub),
+        destination_hub=hub_info(dest_hub),
+        frontend_url=settings.FRONTEND_URL,
         refund_type=normalize_refund_type(refund_type, refund_amount >= (order.delivery_fee or 0)),
         original_amount=order.delivery_fee,
     )

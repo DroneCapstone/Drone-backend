@@ -99,6 +99,11 @@ def _send_mission_scheduled_email_sync(
     order_id: str,
     mission_id: str,
     frontend_url: Optional[str],
+    origin_hub: Optional[dict] = None,
+    destination_hub: Optional[dict] = None,
+    eta: Optional[str] = None,
+    receiver_name: Optional[str] = None,
+    receiver_phone: Optional[str] = None,
 ) -> None:
     """Run synchronous email HTTP call inside a background thread so API response never blocks."""
     from app.core.email import send_mission_scheduled_email
@@ -110,6 +115,11 @@ def _send_mission_scheduled_email_sync(
                 order_id=order_id,
                 mission_id=mission_id,
                 frontend_url=frontend_url,
+                origin_hub=origin_hub,
+                destination_hub=destination_hub,
+                eta=eta,
+                receiver_name=receiver_name,
+                receiver_phone=receiver_phone,
             )
         )
     except Exception as exc:
@@ -121,6 +131,11 @@ def _schedule_mission_email_background(
     order_id: str,
     mission_id: str,
     frontend_url: Optional[str],
+    origin_hub: Optional[dict] = None,
+    destination_hub: Optional[dict] = None,
+    eta: Optional[str] = None,
+    receiver_name: Optional[str] = None,
+    receiver_phone: Optional[str] = None,
 ) -> None:
     async def _runner() -> None:
         await asyncio.to_thread(
@@ -129,12 +144,17 @@ def _schedule_mission_email_background(
             order_id,
             mission_id,
             frontend_url,
+            origin_hub,
+            destination_hub,
+            eta,
+            receiver_name,
+            receiver_phone,
         )
 
     try:
         asyncio.create_task(_runner())
     except RuntimeError:
-        _send_mission_scheduled_email_sync(to_email, order_id, mission_id, frontend_url)
+        _send_mission_scheduled_email_sync(to_email, order_id, mission_id, frontend_url, origin_hub, destination_hub, eta, receiver_name, receiver_phone)
 
 
 '''
@@ -5845,7 +5865,7 @@ async def _create_mission_internal(
     # 5. Tạo in-app notification cho Customer trong cùng 1 transaction commit
     from app.core.config import settings
     from app.modules.system.models import Notification, NotificationType
-    emails_to_send: list[tuple[str, str]] = []
+    emails_to_send: list[tuple[str, str, Optional[int], Optional[str], Optional[str]]] = []
     _eta = (mission.scheduled_time or now_naive).strftime("%H:%M %d/%m") if (mission.scheduled_time or now_naive) else "N/A"
     for o_item in bundled_order_objs:
         if o_item.customer_id:
@@ -5866,7 +5886,7 @@ async def _create_mission_internal(
                 created_at=now_naive,
             ))
         if o_item.receiver_email:
-            emails_to_send.append((o_item.receiver_email, o_item.id))
+            emails_to_send.append((o_item.receiver_email, o_item.id, o_item.destination_hub_id, o_item.receiver_name, o_item.receiver_phone))
 
     # hub_list & hub_by_id đã được tải ở trên khi kiểm tra route_override
 
@@ -5913,12 +5933,18 @@ async def _create_mission_internal(
     _invalidate_route_analysis_cache()
 
     # Gửi email thông báo dưới nền (non-blocking) để API Assign/Create Mission trả về tức thì
-    for to_email, o_id in emails_to_send:
+    from app.core.email import hub_info as _hub_info
+    for to_email, o_id, o_dest_hub_id, o_recv_name, o_recv_phone in emails_to_send:
         _schedule_mission_email_background(
             to_email=to_email,
             order_id=o_id,
             mission_id=mission.id,
             frontend_url=settings.FRONTEND_URL,
+            origin_hub=_hub_info(hub_by_id.get(mission.origin_hub_id)),
+            destination_hub=_hub_info(hub_by_id.get(o_dest_hub_id or mission.destination_hub_id)),
+            eta=_eta,
+            receiver_name=o_recv_name,
+            receiver_phone=o_recv_phone,
         )
     return _build_created_mission_response(
         mission=mission,
