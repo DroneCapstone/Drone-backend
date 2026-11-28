@@ -899,8 +899,11 @@ def _arm_first_flight_incident_flag(conn, mode: str) -> int:
     )
     details = {
         "armed": True,
-        "incident_type": "DISCONNECT_CRASH",
+        "incident_type": "FAILSAFE_RTH",
+        "defect_type": "PROPELLER_DAMAGE",
         "severity": "High",
+        "trigger_ratio": 0.85,
+        "force_dest_hub": True,
         "armed_by_mode": mode,
         "armed_at": get_vn_datetime().isoformat(),
     }
@@ -911,7 +914,7 @@ def _arm_first_flight_incident_flag(conn, mode: str) -> int:
                 'reset_db_for_defense',
                 'INFO',
                 'ARM_FIRST_FLIGHT_INCIDENT',
-                'Armed first-flight DISCONNECT_CRASH incident for defense demo (auto-consumed once by drone_simulator)',
+                'Armed first-flight PROPELLER_DAMAGE incident near destination hub (safe landing at dest hub)',
                 CAST(:details AS jsonb),
                 :now_tz
             )

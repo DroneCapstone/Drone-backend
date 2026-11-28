@@ -293,6 +293,7 @@ async def get_incoming_drones(
                 "order_id": order_id,
                 "is_bundled": bundle_info["is_bundled"],
                 "bundled_order_ids": bundle_info["bundled_order_ids"],
+                "relay_pickup_map": bundle_info.get("relay_pickup_map") or {},
                 "total_orders_count": bundle_info["order_count"],
                 "origin_hub_id": origin_hub_id,
                 "destination_hub_id": dest_hub_id,
@@ -2917,7 +2918,7 @@ async def dispatch_drone(
         mission.leg_destination_type = "destination"  # Bay đến destination cuối
     mission.handling_status = HandlingStatus.INCOMING
 
-    # Nếu Order (và các đơn gộp phụ nếu có) đang ở AT_HUB, chuyển sang IN_DELIVERY khi drone cất cánh
+    # Chuyển các đơn thuộc chặng sắp bay (đơn tại Origin Hub ở Leg 1, đơn gộp tại Relay Hub ở Leg kế tiếp) sang IN_DELIVERY
     from app.modules.missions.bundle_service import extract_mission_bundle_info
     _dispatch_bundle_ids = extract_mission_bundle_info(mission).get("bundled_order_ids") or []
     if _dispatch_bundle_ids:
@@ -2925,7 +2926,11 @@ async def dispatch_drone(
             await db.execute(select(OrderModel).where(OrderModel.id.in_(_dispatch_bundle_ids)))
         ).scalars().all()
         for _do in _disp_orders:
-            if _do.status == OrderStatus.AT_HUB:
+            if _do.status == OrderStatus.AT_HUB and (
+                not next_leg.from_hub_id
+                or _do.origin_hub_id == next_leg.from_hub_id
+                or _do.id == mission.order_id
+            ):
                 _do.status = OrderStatus.IN_DELIVERY
                 _do.updated_at = now
 

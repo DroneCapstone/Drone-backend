@@ -178,9 +178,11 @@ ACTIVE_MISSION_STATUSES = [
 def build_bundled_orders_checkpoint_entry(
     primary_order_id: str,
     all_order_ids: list[str],
+    relay_pickup_map: Optional[dict[str, dict[str, Any]]] = None,
 ) -> Optional[dict[str, Any]]:
     """
-    Tạo entry metadata lưu danh sách đơn gộp vào `missions.checkpoints_json` (không cần đổi schema DB).
+    Tạo entry metadata lưu danh sách đơn gộp (kèm thông tin Relay Hub bốc hàng từng đơn)
+    vào `missions.checkpoints_json` (không cần đổi schema DB).
     Chỉ tạo entry khi chuyến bay có từ 2 đơn trở lên.
     """
     clean_ids = list(dict.fromkeys([str(oid).strip() for oid in (all_order_ids or []) if str(oid).strip()]))
@@ -192,9 +194,11 @@ def build_bundled_orders_checkpoint_entry(
     return {
         "type": "bundled_orders",
         "is_bundled": True,
+        "bundle_mode": "RELAY_HUB_ONLY",
         "primary_order_id": primary or clean_ids[0],
         "bundled_order_ids": clean_ids,
         "secondary_order_ids": [oid for oid in clean_ids if oid != (primary or clean_ids[0])],
+        "relay_pickup_map": relay_pickup_map or {},
         "order_count": len(clean_ids),
     }
 
@@ -202,7 +206,7 @@ def build_bundled_orders_checkpoint_entry(
 def extract_mission_bundle_info(mission: Any) -> dict[str, Any]:
     """
     Trích xuất thông tin gộp đơn chính thức từ `mission.checkpoints_json`.
-    Luôn trả về dict chuẩn {is_bundled, bundled_order_ids, secondary_order_ids, order_count}.
+    Luôn trả về dict chuẩn {is_bundled, bundled_order_ids, secondary_order_ids, relay_pickup_map, order_count}.
     """
     primary_id = str(getattr(mission, "order_id", None) or "").strip()
     checkpoints = getattr(mission, "checkpoints_json", None)
@@ -216,16 +220,20 @@ def extract_mission_bundle_info(mission: Any) -> dict[str, Any]:
                 sec_ids = [oid for oid in clean_ids if oid != primary_id]
                 return {
                     "is_bundled": len(clean_ids) > 1,
+                    "bundle_mode": entry.get("bundle_mode") or "RELAY_HUB_ONLY",
                     "bundled_order_ids": clean_ids,
                     "secondary_order_ids": sec_ids,
+                    "relay_pickup_map": entry.get("relay_pickup_map") or {},
                     "order_count": len(clean_ids),
                 }
 
     default_ids = [primary_id] if primary_id else []
     return {
         "is_bundled": False,
+        "bundle_mode": None,
         "bundled_order_ids": default_ids,
         "secondary_order_ids": [],
+        "relay_pickup_map": {},
         "order_count": len(default_ids),
     }
 
@@ -342,26 +350,37 @@ async def resolve_effective_origin_hub_id(
 
 async def get_available_orders_query(
     db: AsyncSession,
-    origin_hub_id: int,
+    origin_hub_id: Optional[int],
     destination_hub_id: int,
     exclude_order_ids: Optional[set[str]] = None,
     require_paid: bool = False,
+    origin_hub_ids: Optional[list[int]] = None,
 ) -> list[Order]:
     """
-    Truy vấn các đơn hàng sẵn sàng gộp tại cùng Trạm gửi và Trạm nhận:
-    - Trạng thái: AT_HUB
-    - Chưa gắn với Mission đang hoạt động nào.
-    - require_paid: Lọc thêm điều kiện thanh toán PAID nếu cần.
+    Truy vấn các đơn hàng sẵn sàng gộp:
+    - Nếu truyền `origin_hub_ids` (Relay-Hub-Only mode): lọc các đơn nằm tại các Relay Hub đó
+      và có cùng `destination_hub_id` với đơn chính.
+    - Ngược lại dùng `origin_hub_id` đơn lẻ.
+    - Trạng thái: AT_HUB, chưa gắn với Mission đang hoạt động nào.
     """
     active_order_ids = await get_active_mission_order_ids(db)
     if exclude_order_ids:
         active_order_ids.update(exclude_order_ids)
 
     conditions = [
-        Order.origin_hub_id == origin_hub_id,
         Order.destination_hub_id == destination_hub_id,
         Order.status == OrderStatus.AT_HUB,
     ]
+    if origin_hub_ids is not None:
+        clean_origs = [int(h) for h in origin_hub_ids if h is not None]
+        if not clean_origs:
+            return []
+        conditions.append(Order.origin_hub_id.in_(clean_origs))
+    elif origin_hub_id is not None:
+        conditions.append(Order.origin_hub_id == origin_hub_id)
+    else:
+        return []
+
     if require_paid:
         conditions.append(Order.payment_status == PaymentStatus.PAID)
 
@@ -369,6 +388,156 @@ async def get_available_orders_query(
     result = await db.execute(query)
     all_orders = result.scalars().all()
     return [o for o in all_orders if o.id not in active_order_ids]
+
+
+def evaluate_bundle_legs_energy(
+    route_legs: list[dict[str, Any]],
+    primary_payload_kg: float,
+    extra_payload_by_pickup_hub: dict[int, float],
+    leg_battery_energy_map: Optional[dict[int, float]] = None,
+    default_battery_energy_wh: Optional[float] = None,
+    safe_battery_ratio: float = 0.80,
+) -> dict[str, Any]:
+    """
+    Phân tích năng lượng AI theo từng chặng (per-leg) khi gộp thêm đơn tại Relay Hub:
+    - Chặng trước Relay Hub bốc đơn giữ nguyên tải trọng đơn chính.
+    - Từ chặng xuất phát tại Relay Hub bốc đơn trở đi đến Hub đích, cộng thêm tải trọng đơn gộp
+      và gọi `predict_flight_energy_cached` để tính lại năng lượng tiêu thụ thực tế.
+    - Kiểm tra ngưỡng an toàn pin 80% (dự phòng tối thiểu 20%) trên từng chặng.
+    """
+    if not route_legs:
+        return {
+            "can_pass_energy_check": True,
+            "base_total_energy_wh": 0.0,
+            "bundled_total_energy_wh": 0.0,
+            "extra_energy_wh": 0.0,
+            "min_remaining_battery_pct": None,
+            "failed_legs": [],
+            "per_leg_energy": [],
+            "reason": "No route legs provided for per-leg energy check.",
+        }
+
+    running_payload = float(primary_payload_kg or 0.0)
+    base_total_wh = 0.0
+    bundled_total_wh = 0.0
+    per_leg_energy: list[dict[str, Any]] = []
+    failed_legs: list[dict[str, Any]] = []
+    min_rem_pct: Optional[float] = None
+
+    for idx, leg in enumerate(route_legs):
+        from_hid = leg.get("from_hub_id")
+        to_hid = leg.get("to_hub_id")
+        dist_km = float(leg.get("distance_km") or 0.0)
+        speed = float(leg.get("speed") or leg.get("flight_speed_mps") or 10.0)
+        altitude = float(leg.get("altitude") or leg.get("flight_altitude_m") or 50.0)
+
+        # Chỉ bốc thêm hàng tại Relay Hub (idx > 0)
+        picked_up_kg = 0.0
+        if idx > 0 and from_hid is not None and int(from_hid) in extra_payload_by_pickup_hub:
+            picked_up_kg = float(extra_payload_by_pickup_hub[int(from_hid)] or 0.0)
+            running_payload = round(running_payload + picked_up_kg, 3)
+
+        base_leg_wh = float(leg.get("energy_wh") or 0.0)
+        if base_leg_wh <= 0.0 and dist_km > 0.0:
+            base_pred = predict_flight_energy_cached(
+                distance_km=dist_km,
+                payload_weight=float(primary_payload_kg or 0.0),
+                speed=speed,
+                altitude=altitude,
+            )
+            base_leg_wh = float(base_pred.get("energy_wh") or base_pred.get("predicted_energy_wh") or 0.0)
+
+        if running_payload > float(primary_payload_kg or 0.0) + 1e-6 and dist_km > 0.0:
+            base_p = predict_flight_energy_cached(
+                distance_km=dist_km,
+                payload_weight=float(primary_payload_kg or 0.0),
+                speed=speed,
+                altitude=altitude,
+            )
+            new_p = predict_flight_energy_cached(
+                distance_km=dist_km,
+                payload_weight=running_payload,
+                speed=speed,
+                altitude=altitude,
+            )
+            base_model_wh = float(base_p.get("energy_wh") or base_p.get("predicted_energy_wh") or 0.0)
+            new_model_wh = float(new_p.get("energy_wh") or new_p.get("predicted_energy_wh") or base_model_wh)
+            delta_wh = max(0.0, new_model_wh - base_model_wh)
+            bundled_leg_wh = round(base_leg_wh + delta_wh, 2)
+        else:
+            bundled_leg_wh = round(base_leg_wh, 2)
+
+        base_total_wh += base_leg_wh
+        bundled_total_wh += bundled_leg_wh
+
+        bat_wh = None
+        if leg_battery_energy_map and idx in leg_battery_energy_map:
+            bat_wh = leg_battery_energy_map[idx]
+        elif leg.get("battery_energy_wh"):
+            bat_wh = float(leg["battery_energy_wh"])
+        elif default_battery_energy_wh:
+            bat_wh = float(default_battery_energy_wh)
+
+        safe_limit_wh = round(bat_wh * safe_battery_ratio, 2) if bat_wh else None
+        rem_pct = round(max(0.0, (1.0 - (bundled_leg_wh / bat_wh)) * 100.0), 1) if (bat_wh and bat_wh > 0) else None
+        if rem_pct is not None:
+            min_rem_pct = rem_pct if min_rem_pct is None else min(min_rem_pct, rem_pct)
+
+        leg_ok = True
+        if safe_limit_wh is not None and bundled_leg_wh > safe_limit_wh:
+            leg_ok = False
+            failed_legs.append({
+                "leg_sequence": idx + 1,
+                "from_hub_id": from_hid,
+                "to_hub_id": to_hid,
+                "payload_kg": running_payload,
+                "required_energy_wh": bundled_leg_wh,
+                "safe_limit_wh": safe_limit_wh,
+                "battery_energy_wh": round(bat_wh, 2),
+                "remaining_battery_pct": rem_pct,
+            })
+
+        per_leg_energy.append({
+            "leg_sequence": idx + 1,
+            "from_hub_id": from_hid,
+            "to_hub_id": to_hid,
+            "distance_km": round(dist_km, 2),
+            "picked_up_kg": round(picked_up_kg, 2),
+            "leg_payload_kg": round(running_payload, 2),
+            "base_energy_wh": round(base_leg_wh, 2),
+            "bundled_energy_wh": bundled_leg_wh,
+            "extra_energy_wh": round(bundled_leg_wh - base_leg_wh, 2),
+            "battery_energy_wh": round(bat_wh, 2) if bat_wh else None,
+            "safe_limit_wh": safe_limit_wh,
+            "remaining_battery_pct": rem_pct,
+            "is_safe": leg_ok,
+        })
+
+    can_pass = len(failed_legs) == 0
+    if can_pass:
+        reason = (
+            f"All {len(route_legs)} leg(s) pass 80% battery safety check "
+            f"(+{round(bundled_total_wh - base_total_wh, 2)} Wh; min reserve {min_rem_pct}%)."
+            if min_rem_pct is not None
+            else f"All {len(route_legs)} leg(s) passed energy check (+{round(bundled_total_wh - base_total_wh, 2)} Wh)."
+        )
+    else:
+        fl = failed_legs[0]
+        reason = (
+            f"Leg {fl['leg_sequence']} (Hub #{fl['from_hub_id']} -> #{fl['to_hub_id']}) with {fl['payload_kg']} kg "
+            f"requires {fl['required_energy_wh']} Wh, exceeding 80% safe battery threshold ({fl['safe_limit_wh']} Wh)."
+        )
+
+    return {
+        "can_pass_energy_check": can_pass,
+        "base_total_energy_wh": round(base_total_wh, 2),
+        "bundled_total_energy_wh": round(bundled_total_wh, 2),
+        "extra_energy_wh": round(bundled_total_wh - base_total_wh, 2),
+        "min_remaining_battery_pct": min_rem_pct,
+        "failed_legs": failed_legs,
+        "per_leg_energy": per_leg_energy,
+        "reason": reason,
+    }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # LUỒNG 1: PRE-ANALYZE CONSOLIDATION (Gom đơn trước khi Phân tích Lộ trình)
@@ -446,30 +615,49 @@ async def validate_bundle_orders(
     order_ids: list[str],
     drone_id: Optional[Union[str, int]] = None,
     strict_payment: bool = False,
+    relay_hub_ids: Optional[list[int]] = None,
+    route_legs: Optional[list[dict[str, Any]]] = None,
+    leg_battery_energy_map: Optional[dict[int, float]] = None,
+    default_battery_energy_wh: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    Xác thực tập hợp đơn hàng định gộp chung một chuyến bay:
-    1. Đảm bảo tất cả đơn hàng cùng origin_hub và destination_hub.
-    2. Đảm bảo tất cả đơn hàng đang AT_HUB (và PAID nếu strict_payment=True).
-    3. Đảm bảo không đơn nào đang nằm trong Mission active khác.
-    4. Nếu có chọn Drone: Kiểm tra tổng tải trọng <= tải trọng tối đa của Drone.
+    Xác thực tập hợp đơn hàng định gộp chung một chuyến bay (Relay-Hub-Only + Payload + Energy):
+    1. Đơn đầu tiên là đơn chính (`A -> Z`).
+    2. Mọi đơn phụ PHẢI nằm tại Relay Hub trên tuyến (`origin_hub_id in relay_hub_ids`) và có cùng
+       `destination_hub_id == Z` (chỉ gộp tại Relay Hub, không bốc tại Hub gốc, không trả lẻ giữa đường).
+    3. Tất cả đơn hàng đang AT_HUB (và PAID nếu strict_payment=True) và chưa nằm trong Mission active.
+    4. Kiểm tra tải trọng <= `drone.payload_capacity_kg`.
+    5. Kiểm tra năng lượng AI theo từng chặng (`evaluate_bundle_legs_energy`) đảm bảo không chặng nào
+       vượt ngưỡng an toàn 80% dung lượng pin khả dụng.
     """
     clean_ids = list(dict.fromkeys([str(oid).strip() for oid in order_ids if str(oid).strip()]))
     if not clean_ids:
         raise HTTPException(status_code=400, detail="Bundled order list cannot be empty")
+    if len(clean_ids) > 2:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Only 1 secondary order can be bundled per mission "
+                "(maximum 2 orders total: 1 primary order + 1 relay-hub order)."
+            ),
+        )
 
     active_order_ids = await get_active_mission_order_ids(db)
+    hub_map = {h.id: h for h in await get_all_hubs_cached(db)}
     orders: list[Order] = []
     total_payload_kg = 0.0
     total_fee = 0.0
 
     ref_origin = None
     ref_dest = None
+    allowed_relay_set: set[int] = {int(h) for h in (relay_hub_ids or []) if h is not None}
+    relay_pickup_map: dict[str, dict[str, Any]] = {}
+    extra_payload_by_pickup_hub: dict[int, float] = {}
 
     orders_res = await db.execute(select(Order).where(Order.id.in_(clean_ids)))
     orders_by_id = {o.id: o for o in orders_res.scalars().all()}
 
-    for oid in clean_ids:
+    for idx_ord, oid in enumerate(clean_ids):
         o = orders_by_id.get(oid)
         if not o:
             raise HTTPException(status_code=404, detail=f"Order #{oid} not found")
@@ -483,30 +671,64 @@ async def validate_bundle_orders(
         if o.id in active_order_ids:
             raise HTTPException(status_code=400, detail=f"Order #{oid} already has an active flight mission")
 
-        if ref_origin is None:
+        payload = float(o.payload_kg or 0.0)
+        fee = float(o.delivery_fee or 0.0)
+
+        if idx_ord == 0:
             ref_origin = o.origin_hub_id
             ref_dest = o.destination_hub_id
         else:
-            if o.origin_hub_id != ref_origin or o.destination_hub_id != ref_dest:
+            if o.destination_hub_id != ref_dest:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Order #{oid} route (Hub #{o.origin_hub_id} -> #{o.destination_hub_id}) does not match the other orders in the bundle (Hub #{ref_origin} -> #{ref_dest})"
+                    detail=(
+                        f"Order #{oid} destination (Hub #{o.destination_hub_id}) does not match "
+                        f"primary destination (Hub #{ref_dest}). Mid-route drop-off is not supported."
+                    ),
                 )
+            if not allowed_relay_set:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Direct route has no intermediate relay hub; order #{oid} cannot be bundled "
+                        f"(bundling is only allowed at intermediate relay hubs)."
+                    ),
+                )
+            if o.origin_hub_id not in allowed_relay_set:
+                relay_labels = ", ".join(
+                    f"#{hid} ({hub_map[hid].name})" if hid in hub_map else f"#{hid}"
+                    for hid in sorted(allowed_relay_set)
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Order #{oid} origin (Hub #{o.origin_hub_id}) is not a relay hub on this route. "
+                        f"Allowed relay hub(s): {relay_labels}."
+                    ),
+                )
+            p_hub = hub_map.get(o.origin_hub_id)
+            relay_pickup_map[o.id] = {
+                "pickup_hub_id": int(o.origin_hub_id),
+                "pickup_hub_name": p_hub.name if p_hub else f"Hub #{o.origin_hub_id}",
+                "payload_kg": payload,
+            }
+            extra_payload_by_pickup_hub[int(o.origin_hub_id)] = round(
+                extra_payload_by_pickup_hub.get(int(o.origin_hub_id), 0.0) + payload, 3
+            )
 
-        payload = float(o.payload_kg or 0.0)
-        fee = float(o.delivery_fee or 0.0)
         total_payload_kg += payload
         total_fee += fee
         orders.append(o)
 
     total_payload_kg = round(total_payload_kg, 2)
     total_fee = round(total_fee, 2)
+    primary_payload_kg = float(orders[0].payload_kg or 0.0) if orders else 0.0
 
     drone_obj = None
     drone_capacity_kg = None
     remaining_capacity_kg = None
     is_valid = True
-    validation_message = "Order bundle is valid for flight consolidation."
+    validation_message = "Relay-hub order bundle is valid (payload & energy checks passed)."
 
     if drone_id is not None:
         clean_drone_id = str(drone_id).strip()
@@ -534,8 +756,22 @@ async def validate_bundle_orders(
                 f"#{drone_obj.id} ({drone_obj.name}: {drone_capacity_kg} kg). Please select a larger drone or remove some orders."
             )
 
+    energy_analysis: Optional[dict[str, Any]] = None
+    if route_legs:
+        energy_analysis = evaluate_bundle_legs_energy(
+            route_legs=route_legs,
+            primary_payload_kg=primary_payload_kg,
+            extra_payload_by_pickup_hub=extra_payload_by_pickup_hub,
+            leg_battery_energy_map=leg_battery_energy_map,
+            default_battery_energy_wh=default_battery_energy_wh,
+        )
+        if is_valid and not energy_analysis["can_pass_energy_check"]:
+            is_valid = False
+            validation_message = f"Energy check failed: {energy_analysis['reason']}"
+
     return {
         "is_valid": is_valid,
+        "bundle_mode": "RELAY_HUB_ONLY",
         "message": validation_message,
         "total_orders": len(orders),
         "order_ids": clean_ids,
@@ -543,14 +779,21 @@ async def validate_bundle_orders(
         "total_delivery_fee": total_fee,
         "origin_hub_id": ref_origin,
         "destination_hub_id": ref_dest,
+        "relay_hub_ids": sorted(allowed_relay_set),
+        "relay_pickup_map": relay_pickup_map,
         "drone_id": drone_obj.id if drone_obj else None,
         "drone_name": drone_obj.name if drone_obj else None,
         "drone_capacity_kg": drone_capacity_kg,
         "remaining_capacity_kg": remaining_capacity_kg,
+        "energy_analysis": energy_analysis,
         "orders_detail": [
             {
                 "order_id": o.id,
                 "package_label": o.package_label,
+                "package_type": o.package_type,
+                "origin_hub_id": o.origin_hub_id,
+                "origin_hub_name": hub_map[o.origin_hub_id].name if o.origin_hub_id in hub_map else None,
+                "destination_hub_id": o.destination_hub_id,
                 "payload_kg": float(o.payload_kg or 0.0),
                 "receiver_name": o.receiver_name,
                 "delivery_fee": float(o.delivery_fee or 0.0),
@@ -561,8 +804,9 @@ async def validate_bundle_orders(
         ]
     }
 
+
 # ══════════════════════════════════════════════════════════════════════════════
-# LUỒNG 2: POST-ANALYZE CONSOLIDATION (Ghép đơn sau khi đã Phân tích Tuyến đường)
+# LUỒNG 2: POST-ANALYZE CONSOLIDATION (Ghép đơn TẠI RELAY HUB sau khi Phân tích)
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def get_post_analyze_bundle_candidates(
@@ -571,14 +815,20 @@ async def get_post_analyze_bundle_candidates(
     drone_id: Union[str, int],
     route_id: Optional[str] = None,
     require_paid: bool = False,
+    relay_hub_ids: Optional[list[int]] = None,
+    route_legs: Optional[list[dict[str, Any]]] = None,
+    leg_battery_energy_map: Optional[dict[int, float]] = None,
+    default_battery_energy_wh: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    Hiển thị các đơn hàng có thể ghép thêm vào Drone và tuyến đường đã chọn:
-    - Tính tải trọng còn dư của Drone sau khi chở đơn chính:
-        remaining_capacity = drone.payload_capacity - primary_order.payload
-    - Tìm các đơn hàng cùng Hub xuất phát & Hub đích, có payload <= remaining_capacity.
-    - Sắp xếp theo FIFO (đơn tạo trước được ưu tiên ghép).
-    - Không yêu cầu phân tích lại lộ trình (tránh vòng lặp lớn).
+    Hiển thị các đơn hàng có thể ghép thêm TẠI RELAY HUB trên tuyến đường đã chọn:
+    - Rule: Chỉ lấy các đơn đang AT_HUB tại Relay Hub (`origin_hub_id in relay_hub_ids`) và
+      cùng Hub đích cuối cùng (`destination_hub_id == primary_order.destination_hub_id`).
+    - Nếu tuyến bay thẳng không có Relay Hub (`relay_hub_ids` rỗng) -> trả danh sách rỗng.
+    - Kiểm tra ĐỒNG THỜI 2 điều kiện cho từng ứng viên:
+        1. Payload: `order_weight <= remaining_capacity` (`drone_capacity - primary_payload`).
+        2. Energy: chạy AI `evaluate_bundle_legs_energy` trên từng chặng từ Relay Hub bốc hàng
+           đến đích cuối, đảm bảo không chặng nào vượt 80% dung lượng pin khả dụng.
     """
     clean_order_id = str(primary_order_id).strip()
     primary_order = await db.get(Order, clean_order_id)
@@ -608,22 +858,71 @@ async def get_post_analyze_bundle_candidates(
     origin_hub = hub_map.get(primary_order.origin_hub_id)
     dest_hub = hub_map.get(primary_order.destination_hub_id)
 
-    candidates = await get_available_orders_query(
-        db=db,
-        origin_hub_id=primary_order.origin_hub_id,
-        destination_hub_id=primary_order.destination_hub_id,
-        exclude_order_ids={primary_order.id},
-        require_paid=require_paid,
-    )
+    clean_relay_ids = [
+        int(h) for h in (relay_hub_ids or [])
+        if h is not None and int(h) not in (primary_order.origin_hub_id, primary_order.destination_hub_id)
+    ]
+    relay_hubs_info = [
+        {
+            "hub_id": hid,
+            "hub_name": hub_map[hid].name if hid in hub_map else f"Hub #{hid}",
+            "hub_code": hub_map[hid].code if hid in hub_map else None,
+        }
+        for hid in clean_relay_ids
+    ]
+
+    if not clean_relay_ids:
+        candidates: list[Order] = []
+        bundle_rule_note = (
+            "Direct route has no intermediate relay hub. Order bundling is only supported "
+            "for orders waiting at intermediate relay hubs heading to the same final destination."
+        )
+    else:
+        candidates = await get_available_orders_query(
+            db=db,
+            origin_hub_id=None,
+            origin_hub_ids=clean_relay_ids,
+            destination_hub_id=primary_order.destination_hub_id,
+            exclude_order_ids={primary_order.id},
+            require_paid=require_paid,
+        )
+        bundle_rule_note = (
+            "Relay-hub-only consolidation (max 1 bundled order): showing AT_HUB orders at intermediate relay hub(s) "
+            "heading to the same final destination, verified against both payload capacity and per-leg AI energy (80% battery safety)."
+        )
 
     eligible_candidates = []
     for o in candidates:
         order_weight = float(o.payload_kg or 0.0)
         can_fit = order_weight <= remaining_capacity
+        pickup_hub = hub_map.get(o.origin_hub_id)
+
+        energy_eval = evaluate_bundle_legs_energy(
+            route_legs=route_legs or [],
+            primary_payload_kg=primary_payload,
+            extra_payload_by_pickup_hub={int(o.origin_hub_id): order_weight},
+            leg_battery_energy_map=leg_battery_energy_map,
+            default_battery_energy_wh=default_battery_energy_wh,
+        )
+        can_pass_energy = bool(energy_eval["can_pass_energy_check"])
+        is_eligible = bool(can_fit and can_pass_energy)
+
+        ineligible_reason = None
+        if not can_fit:
+            ineligible_reason = (
+                f"Exceeds remaining payload capacity ({order_weight} kg > {remaining_capacity} kg)."
+            )
+        elif not can_pass_energy:
+            ineligible_reason = energy_eval["reason"]
+
         eligible_candidates.append({
             "order_id": o.id,
             "package_label": o.package_label,
+            "package_type": o.package_type,
             "payload_kg": order_weight,
+            "pickup_relay_hub_id": o.origin_hub_id,
+            "pickup_relay_hub_name": pickup_hub.name if pickup_hub else f"Hub #{o.origin_hub_id}",
+            "destination_hub_id": o.destination_hub_id,
             "receiver_name": o.receiver_name,
             "receiver_phone": o.receiver_phone,
             "delivery_fee": float(o.delivery_fee or 0.0),
@@ -632,17 +931,35 @@ async def get_post_analyze_bundle_candidates(
             "created_at": o.created_at.isoformat() if o.created_at else None,
             "can_fit_in_remaining_capacity": can_fit,
             "remaining_after_this_order": round(remaining_capacity - order_weight, 2) if can_fit else None,
+            "can_pass_energy_check": can_pass_energy,
+            "is_eligible_to_bundle": is_eligible,
+            "ineligible_reason": ineligible_reason,
+            "energy_analysis": {
+                "base_total_energy_wh": energy_eval["base_total_energy_wh"],
+                "bundled_total_energy_wh": energy_eval["bundled_total_energy_wh"],
+                "extra_energy_wh": energy_eval["extra_energy_wh"],
+                "min_remaining_battery_pct": energy_eval["min_remaining_battery_pct"],
+                "reason": energy_eval["reason"],
+                "per_leg_energy": energy_eval["per_leg_energy"],
+            },
         })
 
-    # Đưa các đơn vừa tải lên đầu
-    eligible_candidates.sort(key=lambda x: (not x["can_fit_in_remaining_capacity"], x["created_at"] or ""))
+    # Đưa các đơn đạt CẢ payload lẫn energy lên đầu, sau đó FIFO
+    eligible_candidates.sort(
+        key=lambda x: (not x["is_eligible_to_bundle"], not x["can_fit_in_remaining_capacity"], x["created_at"] or "")
+    )
 
     return {
         "workflow": "POST_ANALYZE",
+        "bundle_mode": "RELAY_HUB_ONLY",
+        "max_secondary_orders": 1,
+        "bundle_rule_note": bundle_rule_note,
         "route_id": route_id,
+        "relay_hubs": relay_hubs_info,
         "primary_order": {
             "order_id": primary_order.id,
             "package_label": primary_order.package_label,
+            "package_type": primary_order.package_type,
             "payload_kg": primary_payload,
             "origin_hub_id": primary_order.origin_hub_id,
             "origin_hub_name": origin_hub.name if origin_hub else None,
@@ -666,4 +983,5 @@ async def get_post_analyze_bundle_candidates(
         "available_bundle_candidates": eligible_candidates,
         "total_available_candidates": len(eligible_candidates),
         "fittable_candidates_count": sum(1 for c in eligible_candidates if c["can_fit_in_remaining_capacity"]),
+        "eligible_candidates_count": sum(1 for c in eligible_candidates if c["is_eligible_to_bundle"]),
     }

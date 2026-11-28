@@ -549,15 +549,22 @@ class MissionCreateRequest(BaseModel):
 
 class PreAnalyzeBundleCandidatesRequest(BaseModel):
     orderId: str
+    relayHubIds: Optional[list[int]] = None
 
 class ValidateBundleRequest(BaseModel):
     orderIds: list[str]
     droneId: Optional[Union[str, int]] = None
+    routeId: Optional[str] = None
+    relayHubIds: Optional[list[int]] = None
+    legs_detail: Optional[list[RouteLegSchema]] = None
 
 class PostAnalyzeBundleCandidatesRequest(BaseModel):
     orderId: str
     droneId: Union[str, int]
     routeId: Optional[str] = None
+    batteryId: Optional[str] = None
+    relayHubIds: Optional[list[int]] = None
+    legs_detail: Optional[list[RouteLegSchema]] = None
 
 # ── Failsafe & Dynamic In-flight Divert Schemas ───────────────
 
