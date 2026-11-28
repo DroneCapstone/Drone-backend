@@ -211,6 +211,7 @@ async def lifespan(app: FastAPI):
             # create_all không thêm cột vào bảng đã tồn tại -> thêm cột ảnh minh chứng cho notifications
             from sqlalchemy import text as _sql_text
             await conn.execute(_sql_text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS image_urls JSON"))
+            await conn.execute(_sql_text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS payload JSON"))
     except Exception as e:
         print(f"[STARTUP DB WARNING] Không thể chạy create_all lúc khởi động (bỏ qua để giữ Server online): {e}")
         

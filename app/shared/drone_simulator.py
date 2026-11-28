@@ -226,6 +226,9 @@ def _interpolate(lat1: float, lon1: float, lat2: float, lon2: float, steps: int)
 
 # ── Core simulator ────────────────────────────────────────────────────────────
 
+from app.shared.notification_payload import make_payload
+
+
 async def _notify_hub_technicians_drone_arrived(
     db: AsyncSession,
     mission: Mission,
@@ -289,6 +292,13 @@ async def _notify_hub_technicians_drone_arrived(
                 mission_id=str(mission.id),
                 drone_id=str(mission.drone_id) if mission.drone_id else None,
                 reference_id=f"DRONE_ARRIVED_HUB_{hub.id}_{mission.id}",
+                payload=make_payload(
+                    "INCIDENT_RETURN" if is_incident_return else ("HUB_ARRIVAL" if is_final_hub else "RELAY_ARRIVAL"),
+                    order_id=mission.order_id, mission_id=str(mission.id), drone_id=mission.drone_id,
+                    battery_id=mission.battery_id,
+                    hub_name=None if (not is_final_hub and not is_incident_return) else hub.name,
+                    relay_hub_name=hub.name if (not is_final_hub and not is_incident_return) else None,
+                ),
                 created_at=now_tz,
             ))
         return len(tech_ids)
@@ -354,6 +364,12 @@ async def _notify_hub_technicians_drone_approaching(
                     mission_id=str(mission.id),
                     drone_id=str(mission.drone_id) if mission.drone_id else None,
                     reference_id=ref_id,
+                    payload=make_payload(
+                        "DRONE_APPROACHING", order_id=mission.order_id, mission_id=str(mission.id),
+                        drone_id=mission.drone_id, battery_id=mission.battery_id,
+                        hub_name=hub.name if is_final_hub else None,
+                        relay_hub_name=None if is_final_hub else hub.name,
+                    ),
                     created_at=now_tz,
                 ))
             await db.commit()

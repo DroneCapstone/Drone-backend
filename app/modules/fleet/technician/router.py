@@ -31,6 +31,7 @@ from app.modules.missions.models import Mission, MissionStatus, HandlingStatus, 
 from app.modules.missions.schemas import OrderProofImageCreate, build_order_proof_image_entry
 from app.shared.image_storage import normalize_and_store_image
 from app.core.config import settings
+from app.shared.notification_payload import make_payload
 
 router = APIRouter(prefix="/technician/fleet", tags=["Fleet"])
 
@@ -969,6 +970,9 @@ async def confirm_arrival(
                             ),
                             notifications_type=_NT.MISSION_STATUS,
                             reference_id=f"DRONE_ARRIVED_{mission.id}",
+                            payload=make_payload(
+                                "HUB_ARRIVAL", order_id=order_obj.id, mission_id=str(mission.id), hub_name=hub_name,
+                            ),
                             mission_id=str(mission.id),
                             created_at=now,
                         ))
@@ -997,6 +1001,14 @@ async def confirm_arrival(
                                     ),
                                     notifications_type=_ANT.MAINTENANCE,
                                     reference_id=f"DRONE_ARRIVED_TECH_{mission.id}",
+                                    payload=make_payload(
+                                        "HUB_ARRIVAL_INSPECTION", order_id=order_obj.id, mission_id=str(mission.id),
+                                        hub_name=_a_hub_name, drone_id=mission.drone_id, battery_id=mission.battery_id,
+                                        checklist=[
+                                            {"item_name": "Post-flight drone inspection", "is_completed": False},
+                                            {"item_name": "Check battery condition", "is_completed": False},
+                                        ],
+                                    ),
                                     mission_id=str(mission.id),
                                     drone_id=str(mission.drone_id) if mission.drone_id else None,
                                     created_at=now,
@@ -1019,6 +1031,10 @@ async def confirm_arrival(
                                 ),
                                 notifications_type=_ONT.MISSION_STATUS,
                                 reference_id=f"PACKAGE_ARRIVED_OP_{mission.id}",
+                                payload=make_payload(
+                                    "PACKAGE_ARRIVED", order_id=order_obj.id, mission_id=str(mission.id),
+                                    hub_name=_o_hub_name, drone_id=mission.drone_id, battery_id=mission.battery_id,
+                                ),
                                 mission_id=str(mission.id),
                                 created_at=now,
                             ))
@@ -1440,6 +1456,16 @@ async def update_drone_status(
         except Exception as e:
             print(f"[ACTIVITY LOG ERROR] Failed to log drone status change: {e}")
     
+    try:
+        from app.modules.system.notifications.service import notify_drone_status_change
+        await notify_drone_status_change(
+            db, drone_id=drone_id,
+            old_status=old_status.value if hasattr(old_status, 'value') else str(old_status),
+            new_status=body.status.value if hasattr(body.status, 'value') else str(body.status),
+            reason=getattr(body, 'reason', None), exclude_user_ids=[str(user.id)],
+        )
+    except Exception as e:
+        print(f'[NOTIFICATION] Failed to notify drone status change: {e}')
     drone.status = body.status
     await db.commit()
     from app.modules.missions.bundle_service import invalidate_route_analysis_cache
@@ -2310,6 +2336,19 @@ async def update_inspection(
                 db.add(activity_log)
         except Exception as e:
             print(f"[ERROR] Failed to log inspection to activity_logs: {e}")
+        try:
+            from app.modules.system.notifications.service import notify_part_replacement, notify_work_order_completed
+            await notify_work_order_completed(
+                db, work_order=wo, drone_id=wo.drone_id, proof_image_url=normalized_wo_proof_url,
+                exclude_user_ids=[str(user.id)],
+            )
+            if normalized_parts_proof_url:
+                await notify_part_replacement(
+                    db, work_order=wo, parts_note=body.action_taken, proof_image_url=normalized_parts_proof_url,
+                    exclude_user_ids=[str(user.id)],
+                )
+        except Exception as e:
+            print(f'[NOTIFICATION] Failed to notify work order completion: {e}')
     
     new_log = {
         "id": len(wo.status_logs_json or []) + 1,
@@ -2822,7 +2861,15 @@ async def swap_battery_at_relay(
                 
         except Exception as e:
             print(f"[ACTIVITY LOG ERROR] Failed to log battery swap: {e}")
-
+    try:
+        from app.modules.system.notifications.service import notify_battery_swap
+        await notify_battery_swap(
+            db, mission=mission, relay_hub_id=relay_hub_id, old_battery_id=old_battery_id,
+            new_battery_id=new_battery.id, proof_image_url=(body.proof_image_url if body else None),
+            exclude_user_ids=[str(user.id)],
+        )
+    except Exception as e:
+        print(f'[NOTIFICATION] Failed to notify battery swap: {e}')
     await db.commit()
 
     return {
@@ -3046,6 +3093,14 @@ async def dispatch_drone(
             ))
     except Exception as e:
         print(f"[NOTIFICATION] Lỗi gửi thông báo dispatch cho Operator: {e}")
+    try:
+        from app.modules.system.notifications.service import notify_next_leg_takeoff
+        await notify_next_leg_takeoff(
+            db, mission=mission, leg_sequence=next_leg.sequence_no, total_legs=total_legs,
+            from_hub_id=next_leg.from_hub_id, audience=('customer',), exclude_user_ids=[str(user.id)],
+        )
+    except Exception as e:
+        print(f'[NOTIFICATION] Failed to notify next leg takeoff: {e}')
 
     # ── Mục 8: Log hình ảnh minh chứng PACKAGE_LOADED_TO_DRONE cho tất cả orders ────
     if body and body.proof_image_url and mission.order_id:

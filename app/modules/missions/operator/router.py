@@ -9,6 +9,7 @@ import time
 import asyncio
 
 from app.core.timezone import get_vn_naive_datetime, get_vn_datetime
+from app.shared.notification_payload import make_payload
 from app.database.db import get_async_db
 from app.shared.dependencies import RoleChecker, CurrentUser
 from app.shared.roles import UserRole
@@ -5858,6 +5859,10 @@ async def _create_mission_internal(
                 notifications_type=NotificationType.MISSION_STATUS,
                 mission_id=str(mission.id),
                 reference_id=f"MISSION_SCHEDULED_{mission.id}",
+                payload=make_payload(
+                    "MISSION_SCHEDULED", order_id=o_item.id, mission_id=str(mission.id),
+                    drone_id=mission.drone_id, battery_id=mission.battery_id,
+                ),
                 created_at=now_naive,
             ))
         if o_item.receiver_email:
@@ -5891,6 +5896,14 @@ async def _create_mission_internal(
                     notifications_type=NotificationType.MISSION_STATUS,
                     mission_id=str(mission.id),
                     reference_id=f"MISSION_SCHEDULED_TECH_{mission.id}",
+                    payload=make_payload(
+                        "MISSION_SCHEDULED_TECH", order_id=mission.order_id, mission_id=str(mission.id),
+                        hub_name=_origin_hub_name, drone_id=mission.drone_id, battery_id=mission.battery_id,
+                        checklist=[
+                            {"item_name": "Prepare drone", "is_completed": False},
+                            {"item_name": "Prepare / charge batteries", "is_completed": False},
+                        ],
+                    ),
                     created_at=now_naive,
                 ))
     except Exception as _e:

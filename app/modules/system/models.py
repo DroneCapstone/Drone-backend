@@ -37,6 +37,10 @@ class Notification(Base):
     mission_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Danh sách đường dẫn ảnh minh chứng đính kèm thông báo (vd: ["/uploads/evidence/2026-11-26/abc.jpg"])
     image_urls: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Dữ liệu chi tiết chuẩn của sự kiện (xem app/shared/notification_payload.py):
+    # event, order_id, mission_id, hub_name, relay_hub_name, drone_id, battery_id, work_order_id,
+    # weather_evidence, checklist, proof_image_url, note
+    payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class EvidencePhoto(Base):

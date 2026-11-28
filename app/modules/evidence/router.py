@@ -49,7 +49,7 @@ EVIDENCE_STAGES = {
 class EvidenceUploadRequest(BaseModel):
     stage: str = Field(..., description=f"Một trong: {list(EVIDENCE_STAGES)}")
     images: List[str] = Field(..., min_length=1, max_length=MAX_IMAGES_PER_REQUEST,
-                              description="Ảnh dạng base64 hoặc data URL (jpeg/png/webp, tối đa 5MB/ảnh)")
+                              description="data:image/...;base64,... (jpeg/png/webp, tối đa 5MB/ảnh) hoặc URL sẵn có (http/https, /api/v1/uploads/...) giữ nguyên")
     order_id: Optional[str] = None
     mission_id: Optional[str] = None
     drone_id: Optional[str] = None
@@ -70,6 +70,24 @@ class EvidencePhotoOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+MAX_URL_LENGTH = 500
+
+
+def _is_existing_url(value: str) -> bool:
+    """URL sẵn có (http/https hoặc /api/v1/uploads/...) -> giữ nguyên, không xử lý lại."""
+    v = value.strip()
+    return v.startswith(("http://", "https://", "/api/"))
+
+
+def _stage_category(stage: str, has_work_order: bool) -> str:
+    """Thư mục lưu ảnh trong uploads/<category>/ (chỉ dùng các category image_storage hỗ trợ)."""
+    if has_work_order and stage in ("MAINTENANCE", "PART_REPLACEMENT"):
+        return "work_orders"
+    if stage in ("DRONE_STATUS_CHANGE", "MAINTENANCE", "PART_REPLACEMENT"):
+        return "fleet"
+    return "proofs"
 
 
 def _decode_image(raw: str) -> tuple[bytes, str]:
@@ -127,14 +145,28 @@ async def upload_evidence(
         raise HTTPException(status_code=400, detail=f"Stage {stage} requires order_id or mission_id")
 
     # Giải mã + kiểm tra TẤT CẢ ảnh trước khi ghi bất cứ thứ gì
-    decoded = [_decode_image(img) for img in body.images]
+    # Mỗi phần tử: URL sẵn có (giữ nguyên) hoặc Base64 (đã kiểm tra, sẽ lưu ra ổ đĩa server)
+    prepared: List[tuple[str, Optional[str]]] = []  # (existing_url, None) | ("", data_uri)
+    for img in body.images:
+        if _is_existing_url(img):
+            if len(img.strip()) > MAX_URL_LENGTH:
+                raise HTTPException(status_code=400, detail="Image URL is too long")
+            prepared.append((img.strip(), None))
+        else:
+            blob, ext = _decode_image(img)
+            raw = img.strip()
+            data_uri = raw if raw.startswith("data:image/") else f"data:image/{ext};base64,{raw}"
+            prepared.append(("", data_uri))
 
     now = get_vn_datetime()
+    category = _stage_category(stage, bool(body.work_order_id))
     urls: List[str] = []
-    for blob, ext in decoded:
-        # Dùng chung lớp lưu ảnh của hệ thống (nén WebP, URL công khai /api/v1/uploads/proofs/...)
-        data_uri = f"data:image/{ext};base64,{base64.b64encode(blob).decode()}"
-        url = await asyncio.to_thread(normalize_and_store_image, data_uri, "proofs")
+    for existing_url, data_uri in prepared:
+        if data_uri is None:
+            urls.append(existing_url)
+            continue
+        # Lưu file vật lý uploads/<category>/..., DB chỉ giữ URL ngắn (<=250KB giữ nguyên định dạng, lớn hơn nén WebP)
+        url = await asyncio.to_thread(normalize_and_store_image, data_uri, category)
         if not url or url.startswith("data:"):
             raise HTTPException(status_code=500, detail="Failed to store image")
         urls.append(url)

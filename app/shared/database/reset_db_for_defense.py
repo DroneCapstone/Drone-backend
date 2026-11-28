@@ -109,6 +109,7 @@ CLEAR_ORDER = [
     "orders",                 # FK -> accounts, hubs
     "drone_daily_stats",      # FK -> drones
     "saved_addresses",        # FK -> accounts, hubs
+    "evidence_photos",        # ref -> orders, missions, drones (chỉ xóa dòng DB; file ảnh trong uploads/ được giữ nguyên)
     "notifications",          # ref -> accounts, drones, work_orders, missions
     "activity_logs",          # ref -> accounts
     "system_logs",            # system cron logs
@@ -130,6 +131,7 @@ SERIAL_ID_TABLES = [
     "work_orders",
     "drone_daily_stats",
     "saved_addresses",
+    "evidence_photos",
     "notifications",
     "activity_logs",
     "system_logs",

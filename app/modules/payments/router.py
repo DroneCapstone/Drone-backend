@@ -32,6 +32,7 @@ from app.shared.roles import UserRole
 from app.modules.missions.models import Order, PaymentStatus, OrderStatus, OrderStatus
 from app.core.config import settings
 from app.modules.payments.payos_client import get_payos
+from app.shared.notification_payload import make_payload
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
@@ -220,6 +221,7 @@ async def _notify_customer_payment_confirmed(db: AsyncSession, order: Order, pai
             ),
             notifications_type=NotificationType.PAYMENT,
             reference_id=ref_id,
+            payload=make_payload("ORDER_PAID", order_id=order.id, note=fee_str),
             created_at=vn_now,
         ))
 
@@ -249,6 +251,13 @@ async def _notify_customer_payment_confirmed(db: AsyncSession, order: Order, pai
                         ),
                         notifications_type=NotificationType.MISSION_STATUS,
                         reference_id=f"ORDER_INCOMING_TECH_{order.id}",
+                        payload=make_payload(
+                            "ORDER_INCOMING", order_id=order.id, hub_name=_hub_name,
+                            checklist=[
+                                {"item_name": "Verify package matches order (type, weight)", "is_completed": False},
+                                {"item_name": "Photograph package at handover", "is_completed": False},
+                            ],
+                        ),
                         created_at=vn_now,
                     ))
 
@@ -512,6 +521,7 @@ async def execute_order_refund(
                     ),
                     notifications_type=_NT.PAYMENT,
                     reference_id=f"REFUND_CUSTOMER_{order.id}",
+                    payload=make_payload(f"REFUND_{kind}", order_id=order.id, note=f"{amt} - {reason}"),
                     created_at=now,
                 ))
             for _oid in await get_operator_ids(db):

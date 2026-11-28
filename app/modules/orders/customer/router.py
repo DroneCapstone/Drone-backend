@@ -515,9 +515,10 @@ async def cancel_order_with_reason(
     """
     **[Customer API] Hủy đơn hàng kèm lý do.**
 
-    Chỉ được hủy khi:
-    - Order đang ở trạng thái `PENDING`.
-    - Chưa thanh toán (UNPAID/PENDING payment).
+    Chỉ được hủy khi chưa có mission và thuộc 1 trong 2 trường hợp:
+    - Order `PENDING` và chưa thanh toán: hủy thẳng.
+    - Order `AWAITING_DROP_OFF` đã thanh toán (PAID) nhưng chưa mang hàng ra Hub: hủy + hoàn 100% qua PayOS
+      (lý do `changed_hub` = hoàn tiền do đổi Hub). Thông báo + email hoàn tiền gửi Customer, Operator, Admin.
     - Lý do phải thuộc danh sách: `changed_my_mind`, `wrong_information`, `price_too_high`,
       `found_alternative`, `delivery_too_slow`, `other`.
     """

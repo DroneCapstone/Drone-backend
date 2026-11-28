@@ -11,7 +11,7 @@ DELETE /notifications/clear-read — xóa tất cả đã đọc
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, and_, func
+from sqlalchemy import select, update, delete, and_, or_, func
 from pydantic import BaseModel
 from typing import Optional, Union, List
 from datetime import datetime
@@ -36,9 +36,29 @@ class NotificationResponse(BaseModel):
     work_order_id: Optional[int] = None
     mission_id: Optional[str] = None
     image_urls: Optional[List[str]] = None
+    payload: Optional[dict] = None
+    # Tóm tắt lấy từ payload để list không phải truy vấn thêm
+    stage: Optional[str] = None
+    hub_name: Optional[str] = None
+    proof_image_url: Optional[str] = None
+    has_proof: bool = False
 
     class Config:
         from_attributes = True
+
+
+def _serialize(item, user: CurrentUser) -> NotificationResponse:
+    '''Customer không được thấy drone_id / battery_id / work_order_id / checklist trong payload.'''
+    from app.shared.roles import UserRole
+    out = NotificationResponse.model_validate(item)
+    if user.role == UserRole.CUSTOMER and out.payload:
+        out.payload = {k: v for k, v in out.payload.items() if k not in ('drone_id', 'battery_id', 'work_order_id', 'checklist')}
+    p = out.payload or {}
+    out.stage = p.get('stage') or p.get('event')
+    out.hub_name = p.get('hub_name') or p.get('relay_hub_name')
+    out.proof_image_url = p.get('proof_image_url') or ((out.image_urls or [None])[0])
+    out.has_proof = bool(out.proof_image_url)
+    return out
 
 
 class NotificationListResponse(BaseModel):
@@ -106,9 +126,50 @@ async def get_notifications(
         unread_count=unread,
         page=page,
         page_size=page_size,
-        items=items,
+        items=[_serialize(i, user) for i in items],
     )
 
+
+# ── GET detail (chuẩn thống nhất cho 4 role) ──────────────────────────
+
+class NotificationDetailResponse(BaseModel):
+    notification: NotificationResponse
+    # Dữ liệu chi tiết CHUẨN: event, order_id, mission_id, hub_name, relay_hub_name, drone_id, battery_id,
+    # work_order_id, weather_evidence, checklist, proof_image_url, note (xem app/shared/notification_payload.py)
+    details: dict
+    order: Optional[dict] = None
+    mission: Optional[dict] = None
+    drone: Optional[dict] = None
+    evidence: List[dict] = []
+
+
+async def _detail_response(notification_id: int, user: CurrentUser, db: AsyncSession) -> "NotificationDetailResponse":
+    """Dựng chi tiết (payload + ActivityLog + checkpoints + work order) và tự động đánh dấu đã đọc."""
+    from app.modules.system.notifications.service import build_notification_detail
+    from app.shared.roles import UserRole
+
+    notif = await db.get(Notification, notification_id)
+    if not notif or str(notif.user_id) != str(user.id):
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    ctx = await build_notification_detail(
+        db, notif, is_customer=(user.role == UserRole.CUSTOMER), user_id=str(user.id),
+    )
+    if not notif.is_read:
+        notif.is_read = True
+        await db.commit()
+        await db.refresh(notif)
+    return NotificationDetailResponse(notification=_serialize(notif, user), **ctx)
+
+
+@router.get("/{notification_id}/detail", response_model=NotificationDetailResponse,
+            summary="Notification detail (alias of GET /notifications/{id}); marks it as read")
+async def get_notification_detail(
+    notification_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    return await _detail_response(notification_id, user, db)
 
 # ── GET unread count ────────────────────────────────────────────────
 
@@ -126,6 +187,22 @@ async def get_unread_count(
 
 # ── PATCH mark one read ─────────────────────────────────────────────
 
+@router.get("/{notification_id}", response_model=NotificationDetailResponse,
+            summary="Notification detail: stage, hub, proof image, checklist, weather snapshot (auto mark read)")
+async def get_notification(
+    notification_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Chi tiết thông báo kết nối ActivityLog.details_json, Mission.checkpoints_json, WorkOrder.inspection_items_json:
+    - `details.stage`, `details.hub_name` (+ `hub_role` ORIGIN/RELAY/DESTINATION, `relay_hub_name`)
+    - `details.proof_image_url` + `evidence[]` (ảnh của đơn hàng / Drone / Pin tại mốc đó)
+    - `details.checklist` (mục đã tick), `details.weather_snapshot` (khi đổi tuyến/trễ hạn do thời tiết)
+    Tự động đặt is_read = true khi mở xem.
+    """
+    return await _detail_response(notification_id, user, db)
+
 @router.patch("/{notification_id}/read", response_model=NotificationResponse,
               summary="Mark a notification as read")
 async def mark_as_read(
@@ -141,7 +218,7 @@ async def mark_as_read(
     notif.is_read = True
     await db.commit()
     await db.refresh(notif)
-    return notif
+    return _serialize(notif, user)
 
 
 # ── PATCH mark all read ─────────────────────────────────────────────
