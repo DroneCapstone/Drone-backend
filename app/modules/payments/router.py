@@ -67,6 +67,8 @@ class PaymentStatusResponse(BaseModel):
 
 class RefundRequest(BaseModel):
     amount: Optional[float] = None  # Nếu None thì hoàn toàn bộ
+    # FULL | PARTIAL | SLA_COMPENSATION | HUB_CHANGE | CUSTOMER_CANCEL. None = tự suy ra từ amount.
+    refund_type: Optional[str] = None
     reason: str  # Lý do hoàn tiền
 
 
@@ -220,6 +222,35 @@ async def _notify_customer_payment_confirmed(db: AsyncSession, order: Order, pai
             reference_id=ref_id,
             created_at=vn_now,
         ))
+
+        # Thông báo Technician tại Hub gửi (Hub A): khách sẽ mang kiện hàng tới để nhận
+        if order.origin_hub_id:
+            from app.modules.auth.models import User as _TUser, ROLE_NAME_TO_ID as _ROLE_MAP
+            from app.modules.system.models import Hub as _THub
+            from app.shared.roles import UserRole as _TRole
+            _tech_role_id = _ROLE_MAP.get(_TRole.TECHNICIAN)
+            if _tech_role_id:
+                _origin_hub = await db.get(_THub, int(order.origin_hub_id))
+                _hub_name = _origin_hub.name if _origin_hub else f"Hub #{order.origin_hub_id}"
+                _tech_ids = (await db.execute(
+                    select(_TUser.id).where(
+                        _TUser.role_id == _tech_role_id,
+                        _TUser.hub_id == int(order.origin_hub_id),
+                    )
+                )).scalars().all()
+                for _tid in _tech_ids:
+                    db.add(Notification(
+                        user_id=_tid,
+                        title=f"Incoming package for Order #{order.id} — {_hub_name}",
+                        message=(
+                            f"Customer has placed and paid Order #{order.id} "
+                            f"({order.package_label or 'Package'}, {order.payload_kg} kg). "
+                            f"Please be ready to receive the package at {_hub_name}."
+                        ),
+                        notifications_type=NotificationType.MISSION_STATUS,
+                        reference_id=f"ORDER_INCOMING_TECH_{order.id}",
+                        created_at=vn_now,
+                    ))
 
         # Gửi email xác nhận thanh toán (non-blocking)
         _sender_email = (order.sender_email or "").strip()
@@ -414,6 +445,128 @@ async def register_webhook(
 
 # ── Hoàn tiền (Refund) ────────────────────────────────────────────────────────
 
+# -- Shared refund helpers ------------------------------------------------------
+
+REFUND_TYPE_LABELS_EN = {
+    "FULL": "Full refund",
+    "PARTIAL": "Partial refund",
+    "SLA_COMPENSATION": "SLA delay compensation",
+    "HUB_CHANGE": "Full refund (Hub change)",
+    "CUSTOMER_CANCEL": "Full refund (order cancelled)",
+}
+
+
+def normalize_refund_type(refund_type: Optional[str], is_full: bool) -> str:
+    rt = (refund_type or "").upper()
+    if rt in REFUND_TYPE_LABELS_EN:
+        return rt
+    return "FULL" if is_full else "PARTIAL"
+
+async def execute_order_refund(
+    db: AsyncSession,
+    order: Order,
+    refund_amount: float,
+    reason: str,
+    initiated_by: str = "Admin",
+    refund_type: Optional[str] = None,
+) -> datetime:
+    """
+    Call PayOS refund, update the Order and notify Customer, Operators and Admins.
+    Does NOT commit: the caller commits. Raises if PayOS fails.
+    """
+    payos = get_payos()
+    await asyncio.to_thread(
+        payos.refund,
+        orderId=order.payment_order_code,
+        amount=int(refund_amount),
+        description=reason[:255],
+    )
+
+    now = get_vn_naive_datetime()
+    is_full = refund_amount >= (order.delivery_fee or 0)
+    # Hoàn một phần (vd: đền bù trễ SLA) -> đơn vẫn giữ PAID; hoàn toàn bộ -> REFUNDED
+    if is_full:
+        order.payment_status = PaymentStatus.REFUNDED
+    order.refund_at = now
+    order.refund_amount = refund_amount
+    order.refund_reason = reason
+    order.refund_status = "PENDING"  # waiting for PayOS confirmation
+    order.updated_at = now
+
+    kind = normalize_refund_type(refund_type, is_full)
+    kind_label = REFUND_TYPE_LABELS_EN[kind]
+
+    try:
+        from app.modules.system.models import Notification as _Notif, NotificationType as _NT
+        from app.shared.workers import get_operator_ids, get_admin_ids
+        amt = f"{int(refund_amount):,} VND"
+        async with db.begin_nested():
+            if order.customer_id:
+                db.add(_Notif(
+                    user_id=str(order.customer_id),
+                    title=f"{kind_label} processed for Order #{order.id}",
+                    message=(
+                        f"{kind_label} of {amt} for order #{order.id} was issued. Reason: {reason}. "
+                        f"Funds usually arrive in 1-3 days."
+                        + (" You can now place a new order with another Hub." if kind == "HUB_CHANGE" else "")
+                    ),
+                    notifications_type=_NT.PAYMENT,
+                    reference_id=f"REFUND_CUSTOMER_{order.id}",
+                    created_at=now,
+                ))
+            for _oid in await get_operator_ids(db):
+                db.add(_Notif(
+                    user_id=str(_oid),
+                    title=f"{kind_label} issued for Order #{order.id}",
+                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}.",
+                    notifications_type=_NT.PAYMENT,
+                    reference_id=f"REFUND_OPERATOR_{order.id}",
+                    created_at=now,
+                ))
+            for _aid in await get_admin_ids(db):
+                db.add(_Notif(
+                    user_id=str(_aid),
+                    title=f"{kind_label} issued for Order #{order.id}",
+                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}.",
+                    notifications_type=_NT.PAYMENT,
+                    reference_id=f"REFUND_ADMIN_{order.id}",
+                    created_at=now,
+                ))
+    except Exception as _e:
+        print(f"[NOTIFY] Failed to send refund notification: {_e}")
+    return now
+
+
+async def send_refund_confirmation_email(
+    background_tasks: BackgroundTasks,
+    db: AsyncSession,
+    order: Order,
+    refund_amount: float,
+    reason: str,
+    refund_type: Optional[str] = None,
+) -> None:
+    """Queue the refund confirmation email to the customer (call after commit)."""
+    email_addr = None
+    if order.customer_id:
+        from app.modules.auth.models import Account
+        acc = await db.get(Account, str(order.customer_id))
+        email_addr = acc.email if (acc and acc.email) else None
+    email_addr = email_addr or (order.sender_email or "").strip() or None
+    if not email_addr:
+        print(f"[REFUND] Order {order.id} has no sender email, skipping refund email")
+        return
+    from app.core.email import send_refund_email
+    background_tasks.add_task(
+        send_refund_email,
+        to_email=email_addr,
+        order_id=order.id,
+        refund_amount=refund_amount,
+        refund_reason=reason,
+        refund_type=normalize_refund_type(refund_type, refund_amount >= (order.delivery_fee or 0)),
+        original_amount=order.delivery_fee,
+    )
+
+
 @router.post(
     "/orders/{order_id}/refund",
     response_model=RefundResponse,
@@ -457,70 +610,16 @@ async def refund_order(
         )
     
     try:
-        payos = get_payos()
-        # Gọi PayOS refund API (non-blocking thread pool)
-        refund_response = await asyncio.to_thread(
-            payos.refund,
-            orderId=order.payment_order_code,
-            amount=int(refund_amount),
-            description=body.reason[:255],
+        now = await execute_order_refund(
+            db, order, refund_amount, body.reason, initiated_by="Admin",
+            refund_type=body.refund_type,
         )
-        
-        # Cập nhật DB
-        now = get_vn_naive_datetime()
-        order.payment_status = PaymentStatus.REFUNDED
-        order.refund_at = now
-        order.refund_amount = refund_amount
-        order.refund_reason = body.reason
-        order.refund_status = "PENDING"  # Chờ PayOS xác nhận
-
-        # Notify customer and admins (same transaction, never breaks the refund)
-        try:
-            from app.modules.system.models import Notification as _Notif, NotificationType as _NT
-            from app.shared.workers import get_admin_ids
-            async with db.begin_nested():
-                if order.customer_id:
-                    db.add(_Notif(
-                        user_id=str(order.customer_id),
-                        title=f"Refund processed for Order #{order_id}",
-                        message=f"A refund of {int(refund_amount):,} VND for order #{order_id} was issued. Reason: {body.reason}. Funds usually arrive in 1-3 days.",
-                        notifications_type=_NT.PAYMENT,
-                        reference_id=f"REFUND_CUSTOMER_{order_id}",
-                        created_at=now,
-                    ))
-                for _aid in await get_admin_ids(db):
-                    db.add(_Notif(
-                        user_id=str(_aid),
-                        title=f"Refund issued for Order #{order_id}",
-                        message=f"Refund of {int(refund_amount):,} VND issued for order #{order_id}. Reason: {body.reason}.",
-                        notifications_type=_NT.PAYMENT,
-                        reference_id=f"REFUND_ADMIN_{order_id}",
-                        created_at=now,
-                    ))
-        except Exception as _e:
-            print(f"[NOTIFY] Failed to send refund notification: {_e}")
-
         await db.commit()
-        
-        # Gửi email hoàn tiền ở nền sau khi commit
-        sender_email_addr = None
-        if order.customer_id:
-            from app.modules.auth.models import Account
-            cust_acc = await db.get(Account, str(order.customer_id))
-            sender_email_addr = cust_acc.email if (cust_acc and cust_acc.email) else None
+        await send_refund_confirmation_email(
+            background_tasks, db, order, refund_amount, body.reason,
+            refund_type=body.refund_type,
+        )
 
-        if sender_email_addr:
-            from app.core.email import send_refund_email
-            background_tasks.add_task(
-                send_refund_email,
-                to_email=sender_email_addr,
-                order_id=order_id,
-                refund_amount=refund_amount,
-                refund_reason=body.reason,
-            )
-        else:
-            print(f"[REFUND] Order {order_id} không tìm thấy email người gửi từ Account, bỏ qua gửi email")
-        
         return RefundResponse(
             message="Refund processed successfully",
             order_id=order_id,

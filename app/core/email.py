@@ -241,22 +241,45 @@ async def send_refund_email(
     order_id: str,
     refund_amount: float,
     refund_reason: str,
+    refund_type: str | None = None,
+    original_amount: float | None = None,
 ) -> bool:
     """
     Gửi email thông báo hoàn tiền cho khách hàng gửi hàng (shipper/sender).
+    refund_type: FULL | PARTIAL | SLA_COMPENSATION | HUB_CHANGE | CUSTOMER_CANCEL.
     """
+    type_titles = {
+        "FULL": "Hoàn tiền toàn bộ đã được xử lý",
+        "PARTIAL": "Hoàn tiền một phần đã được xử lý",
+        "SLA_COMPENSATION": "Đền bù trễ hạn giao hàng (SLA)",
+        "HUB_CHANGE": "Hoàn tiền 100% do đổi Hub",
+        "CUSTOMER_CANCEL": "Hủy đơn và hoàn tiền 100%",
+    }
+    type_notes = {
+        "SLA_COMPENSATION": "Đơn hàng của bạn được giao trễ so với cam kết nên chúng tôi hoàn một phần phí vận chuyển để đền bù.",
+        "HUB_CHANGE": "Đơn hàng đã được hủy để bạn đặt lại với Hub mới. Bạn có thể tạo đơn mới bất cứ lúc nào.",
+        "CUSTOMER_CANCEL": "Đơn hàng đã được hủy theo yêu cầu của bạn trước khi gửi hàng tại Hub.",
+    }
+    kind = refund_type if refund_type in type_titles else "FULL"
+    heading = type_titles[kind]
+    note_html = f'<p style="color: #4b5563;">{type_notes[kind]}</p>' if kind in type_notes else ""
+    original_html = (
+        f"<p><b>Số tiền đã thanh toán:</b> {original_amount:,.0f} VNĐ</p>"
+        if original_amount and kind in ("PARTIAL", "SLA_COMPENSATION") else ""
+    )
     html_body = f"""
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
         <div style="background-color: #16a34a; padding: 20px; text-align: center;">
             <h1 style="color: #ffffff; margin: 0;">DroneOptAI</h1>
         </div>
         <div style="padding: 24px; background-color: #f9fafb; border: 1px solid #e5e7eb;">
-            <h2 style="color: #111827;">Hoàn tiền đã được xử lý</h2>
+            <h2 style="color: #111827;">{heading}</h2>
             <p>Xin chào,</p>
             <p>Chúng tôi đã xử lý hoàn tiền cho đơn hàng của bạn. Vui lòng xem thông tin chi tiết dưới đây:</p>
-            
+            {note_html}
             <div style="background-color: #ffffff; border: 1px solid #e5e7eb; padding: 16px; margin: 16px 0; border-radius: 6px;">
                 <p><b>Mã đơn hàng:</b> {order_id}</p>
+                {original_html}
                 <p><b>Số tiền hoàn:</b> {refund_amount:,.0f} VNĐ</p>
                 <p><b>Lý do hoàn tiền:</b> {refund_reason}</p>
             </div>
@@ -275,7 +298,7 @@ async def send_refund_email(
 
     return await _send_brevo_email_async(
         to_email=to_email,
-        subject=f"[DroneOptAI] Hoàn tiền đơn hàng {order_id}",
+        subject=f"[DroneOptAI] {heading} - đơn hàng {order_id}",
         html_body=html_body,
         log_label="refund",
     )

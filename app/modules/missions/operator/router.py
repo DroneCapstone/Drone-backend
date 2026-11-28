@@ -7098,7 +7098,13 @@ async def execute_mission_failsafe(
             created_at=now_tz,
         ))
 
-    if mission.customer_id:
+    if "weather" in (body.reason or "").lower():
+        # Đổi route do thời tiết: thông báo đầy đủ cho Customer + Technician các Hub liên quan (Operator/Admin đã nhận ở trên)
+        from app.shared.weather_notifications import notify_weather_event
+        await notify_weather_event(
+            db, mission, "REROUTE", body.reason, new_hub_name=target_hub.name, include_operators=False,
+        )
+    elif mission.customer_id:
         db.add(Notification(
             user_id=mission.customer_id,
             title="Flight Route Update",

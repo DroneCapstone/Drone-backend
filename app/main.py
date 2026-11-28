@@ -41,6 +41,8 @@ from app.modules.ai_predictions.router import router as ai_router
 from app.modules.system.router import router as system_router
 from app.modules.system.admin.router import router as system_admin_router
 from app.modules.system.notifications.router import router as notifications_router
+from app.modules.evidence.router import router as evidence_router
+from app.modules.missions.weather_router import router as weather_notice_router
 from app.modules.orders.router import router as orders_router
 from app.modules.orders.customer.addresses import router as addresses_router
 from app.modules.payments.router import router as payments_router
@@ -58,7 +60,7 @@ from app.database.router import router as db_router
 import asyncio
 from app.database.cron_db import run_with_retry
 from app.modules.fleet.technician.service import run_maintenance_alerts_logic, run_battery_overdue_alerts_logic, run_preventive_maintenance_scheduler, run_drone_daily_stats
-from app.shared.workers import run_approval_deadline_watcher, run_telemetry_signal_loss_watcher, run_battery_charging_simulation, run_pickup_reminder_watcher, run_aging_priority_watcher, run_critical_order_notifier, run_deadline_alert_watcher
+from app.shared.workers import run_approval_deadline_watcher, run_telemetry_signal_loss_watcher, run_battery_charging_simulation, run_pickup_reminder_watcher, run_aging_priority_watcher, run_critical_order_notifier, run_deadline_alert_watcher, run_handover_reminder_watcher
 
 async def run_hourly_cronjobs():
     """Vòng lặp chạy ngầm mỗi tiếng (3600s).
@@ -81,6 +83,7 @@ async def run_quarter_cronjobs():
     """
     while True:
         await run_with_retry(run_deadline_alert_watcher, "deadline_alert")
+        await run_with_retry(run_handover_reminder_watcher, "handover_reminder")
         await run_with_retry(run_aging_priority_watcher, "aging_priority")
         await asyncio.sleep(900)
 
@@ -205,6 +208,9 @@ async def lifespan(app: FastAPI):
     try:
         async with async_engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            # create_all không thêm cột vào bảng đã tồn tại -> thêm cột ảnh minh chứng cho notifications
+            from sqlalchemy import text as _sql_text
+            await conn.execute(_sql_text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS image_urls JSON"))
     except Exception as e:
         print(f"[STARTUP DB WARNING] Không thể chạy create_all lúc khởi động (bỏ qua để giữ Server online): {e}")
         
@@ -346,6 +352,9 @@ app.include_router(ai_router, prefix=settings.API_V1_STR)
 app.include_router(system_router, prefix=settings.API_V1_STR)
 app.include_router(system_admin_router, prefix=settings.API_V1_STR)
 app.include_router(notifications_router, prefix=settings.API_V1_STR)
+app.include_router(evidence_router, prefix=settings.API_V1_STR)
+app.include_router(weather_notice_router, prefix=settings.API_V1_STR)
+
 app.include_router(orders_router, prefix=settings.API_V1_STR)
 app.include_router(addresses_router, prefix=settings.API_V1_STR)
 app.include_router(payments_router, prefix=settings.API_V1_STR)

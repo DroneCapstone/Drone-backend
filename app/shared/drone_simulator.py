@@ -297,6 +297,70 @@ async def _notify_hub_technicians_drone_arrived(
         return 0
 
 
+async def _notify_hub_technicians_drone_approaching(
+    mission_id: str,
+    hub_id: int,
+    is_final_hub: bool,
+    leg_seq: int = 0,
+) -> None:
+    """
+    Gửi thông báo tới Technician tại Hub tiếp theo: drone sắp đáp (chuẩn bị bãi đáp / tiếp nhận).
+    Dùng session riêng, lỗi không ảnh hưởng chuyến bay.
+    """
+    try:
+        from app.modules.auth.models import Account, ROLE_NAME_TO_ID
+        from app.modules.system.models import Notification, NotificationType
+        from app.shared.roles import UserRole
+
+        async with AsyncSessionLocal() as db:
+            mission = await db.get(Mission, mission_id)
+            hub = await db.get(Hub, hub_id)
+            if not mission or not hub:
+                return
+            ref_id = f"DRONE_APPROACHING_HUB_{hub.id}_{mission.id}_L{leg_seq}"
+            dup = await db.execute(
+                select(Notification.id).where(
+                    Notification.reference_id == ref_id,
+                    Notification.mission_id == str(mission.id),
+                ).limit(1)
+            )
+            if dup.scalar_one_or_none():
+                return
+
+            tech_role_id = ROLE_NAME_TO_ID.get(UserRole.TECHNICIAN, "TECHNICIAN")
+            tech_ids = list((await db.execute(
+                select(Account.id).where(
+                    Account.role_id == tech_role_id,
+                    Account.is_active == True,
+                    Account.hub_id == hub.id,
+                )
+            )).scalars().all())
+            if not tech_ids:
+                return
+
+            now_tz = get_vn_datetime()
+            if is_final_hub:
+                action = "Please prepare the landing pad and be ready to receive the cargo."
+            else:
+                action = "Please prepare a fresh battery for the relay swap."
+            for tech_id in tech_ids:
+                db.add(Notification(
+                    user_id=tech_id,
+                    title=f"Drone #{mission.drone_id} approaching {hub.name}",
+                    message=(
+                        f"Mission #{mission.id} is about to land at {hub.name}. {action}"
+                    ),
+                    notifications_type=NotificationType.MISSION_STATUS,
+                    mission_id=str(mission.id),
+                    drone_id=str(mission.drone_id) if mission.drone_id else None,
+                    reference_id=ref_id,
+                    created_at=now_tz,
+                ))
+            await db.commit()
+    except Exception as e:
+        print(f"[SIMULATOR] Lỗi gửi notification 'sắp đáp' cho Technician tại Hub #{hub_id}: {e}")
+
+
 async def _find_nearest_active_hub(
     db: AsyncSession,
     lat: float,
@@ -1228,6 +1292,8 @@ async def simulate_mission_flight(mission_id: str) -> None:
             f"type={armed_incident['incident_type']}, severity={armed_incident['severity']}, step={armed_incident['trigger_idx'] + 1}/{total_points}"
         )
 
+    approach_notified = False
+    approach_is_final = str(mission.destination_hub_id) == str(to_hub.id)
     signal_loss_triggered = False  # ← Track nếu SIGNAL_LOSS đã trigger
     signal_loss_duration = 0  # ← Đếm bao nhiêu điểm mất kết nối (tạm thời)
 
@@ -1242,6 +1308,16 @@ async def simulate_mission_flight(mission_id: str) -> None:
         # ── Hạ cánh mượt mà: Bắt đầu giảm từ 80% quãng đường ──
         progress = (idx + 1) / total_points  # 0.0 → 1.0
         is_descending = progress >= 0.8
+
+        # ── Technician tại hub đích của chặng: thông báo "sắp đáp" (1 lần, ở ~80% quãng đường) ──
+        if not approach_notified and progress >= 0.8:
+            approach_notified = True
+            asyncio.create_task(_notify_hub_technicians_drone_approaching(
+                mission_id=str(mission_id),
+                hub_id=to_hub.id,
+                is_final_hub=approach_is_final,
+                leg_seq=leg.sequence_no or 0,
+            ))
         
         if is_descending:
             descent_factor = (progress - 0.8) / 0.2

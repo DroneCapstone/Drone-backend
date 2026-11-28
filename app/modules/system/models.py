@@ -35,6 +35,29 @@ class Notification(Base):
     drone_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
     work_order_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mission_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Danh sách đường dẫn ảnh minh chứng đính kèm thông báo (vd: ["/uploads/evidence/2026-11-26/abc.jpg"])
+    image_urls: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class EvidencePhoto(Base):
+    """Ảnh minh chứng tại từng khâu vận hành (nhận hàng, relay, hạ cánh, bảo trì...)."""
+    __tablename__ = "evidence_photos"
+    __table_args__ = (
+        Index("idx_evidence_order", "order_id"),
+        Index("idx_evidence_mission", "mission_id"),
+        Index("idx_evidence_drone", "drone_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    stage: Mapped[str] = mapped_column(String(40), nullable=False)
+    url: Mapped[str] = mapped_column(String, nullable=False)
+    order_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    mission_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    drone_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    work_order_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    uploaded_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class Hub(Base):

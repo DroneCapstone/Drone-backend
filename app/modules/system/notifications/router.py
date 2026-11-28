@@ -35,6 +35,7 @@ class NotificationResponse(BaseModel):
     drone_id: Optional[Union[str, int]] = None
     work_order_id: Optional[int] = None
     mission_id: Optional[str] = None
+    image_urls: Optional[List[str]] = None
 
     class Config:
         from_attributes = True

@@ -991,6 +991,22 @@ async def confirm_pickup(
                 except Exception as e:
                     print(f"[ACTIVITY LOG ERROR] Failed to log proof image for confirm-pickup: {e}")
     
+    # Thông báo Customer: đơn hàng hoàn thành (người nhận đã lấy hàng)
+    if mission.customer_id:
+        from app.modules.system.models import Notification, NotificationType
+        db.add(Notification(
+            user_id=mission.customer_id,
+            title=f"Order #{mission.order_id} Completed",
+            message=(
+                f"Your order #{mission.order_id} has been picked up by the recipient. "
+                f"Thank you for using DroneOptAI! You can now rate your delivery."
+            ),
+            notifications_type=NotificationType.MISSION_STATUS,
+            reference_id=f"ORDER_COMPLETED_{mission.id}",
+            mission_id=str(mission.id),
+            created_at=now,
+        ))
+
     await db.commit()
     await db.refresh(mission)
     return {

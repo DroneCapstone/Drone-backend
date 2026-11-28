@@ -58,7 +58,7 @@ async def run_approval_deadline_watcher(db: AsyncSession):
     """
     from datetime import timedelta
     now = get_vn_naive_datetime()
-    overdue_cutoff = now - timedelta(days=3)
+    overdue_cutoff = now - PICKUP_CANCEL_AFTER   # cùng mốc 5 ngày với nhắc nhận hàng / email
     result = await db.execute(
         select(Mission).where(
             and_(
@@ -306,7 +306,7 @@ async def run_battery_charging_simulation(db: AsyncSession):
 # ── Hằng số cấu hình cho nhắc nhận hàng ────────────────────────────
 PICKUP_REMINDER_REF = "PICKUP_REMINDER"          # Marker để nhận diện thông báo nhắc (dedup)
 PICKUP_REMINDER_INTERVAL = timedelta(hours=5)    # Cứ mỗi 5 tiếng nhắc 1 lần
-PICKUP_CANCEL_AFTER = timedelta(days=3)          # Quá 3 ngày không nhận thì hủy
+PICKUP_CANCEL_AFTER = timedelta(days=5)          # Quá 5 ngày không nhận thì hủy
 
 
 def _as_naive_utc(dt: datetime | None) -> datetime | None:
@@ -340,14 +340,21 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
     now = get_vn_naive_datetime()
 
     # Lấy các kiện đang chờ khách tới nhận (drone đã đáp hub đích: arrived_at != None, khách chưa nhận: arrival_confirmed_at == None)
+    # Kiện đang chờ người nhận tới lấy = đơn DELIVERED_TO_HUB (technician đã xác nhận hàng tại hub đích)
+    # và mission chưa hoàn tất/hủy. (arrival_confirmed_at được set ngay khi technician xác nhận nên không dùng làm điều kiện lọc.)
+    from app.modules.missions.models import Order as _PickupOrder, OrderStatus as _PickupOrderStatus
     result = await db.execute(
-        select(Mission).where(
+        select(Mission)
+        .join(_PickupOrder, _PickupOrder.id == Mission.order_id)
+        .where(
             and_(
                 Mission.arrived_at.is_not(None),
-                Mission.arrival_confirmed_at.is_(None),
+                _PickupOrder.status == _PickupOrderStatus.DELIVERED_TO_HUB,
                 Mission.status.notin_([
                     MissionStatus.CANCELLED,
                     MissionStatus.MISSION_COMPLETED,
+                    MissionStatus.INCIDENT_RETURN,
+                    MissionStatus.FAILED,
                 ]),
             )
         )
@@ -360,13 +367,13 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
     operator_ids = await get_operator_ids(db)
 
     for mission in waiting_missions:
-        arrived_at = _as_naive_utc(mission.arrived_at)
+        arrived_at = _as_naive_utc(mission.arrival_confirmed_at or mission.arrived_at)
         if arrived_at is None:
             continue
 
         waited = now - arrived_at
 
-        # ── Vế 1: Quá 3 ngày -> hủy hàng ──────────────────────────
+        # ── Vế 1: Quá 5 ngày -> hủy hàng ──────────────────────────
         if waited >= PICKUP_CANCEL_AFTER:
             mission.status = MissionStatus.CANCELLED
             mission.handling_status = None
@@ -385,8 +392,8 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
                     user_id=mission.customer_id,
                     title="Package Cancelled",
                     message=(
-                        f"The package for mission #{mission.id} has been cancelled because you did not "
-                        f"pick it up within 3 days of arrival at the Hub."
+                        f"The package for mission #{mission.id} has been cancelled because the recipient did not "
+                        f"pick it up within 5 days of arrival at the Hub."
                     ),
                     notifications_type=NotificationType.MISSION_STATUS,
                     mission_id=str(mission.id),
@@ -399,8 +406,8 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
                     user_id=op_id,
                     title="Unclaimed Package Cancelled",
                     message=(
-                        f"Mission #{mission.id} was automatically cancelled because the customer did not "
-                        f"pick up the package within 3 days."
+                        f"Mission #{mission.id} was automatically cancelled because the recipient did not "
+                        f"pick up the package within 5 days."
                     ),
                     notifications_type=NotificationType.MISSION_STATUS,
                     mission_id=str(mission.id),
@@ -431,13 +438,32 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
         anchor = _as_naive_utc(last_reminder.created_at) if last_reminder else arrived_at
 
         if now - anchor >= PICKUP_REMINDER_INTERVAL:
+            # Nhắc người NHẬN (recipient) qua email; sender chỉ nhận thông báo trạng thái.
+            if mission.order_id:
+                try:
+                    from app.modules.missions.models import Order as _Order
+                    from app.modules.system.models import Hub as _Hub
+                    from app.core.email import send_hub_arrival_email
+                    from app.core.config import settings as _settings
+                    _ord = await db.get(_Order, mission.order_id)
+                    if _ord and _ord.receiver_email:
+                        _hub = await db.get(_Hub, _ord.destination_hub_id) if _ord.destination_hub_id else None
+                        await send_hub_arrival_email(
+                            to_email=_ord.receiver_email,
+                            order_id=_ord.id,
+                            hub_name=_hub.name if _hub else None,
+                            frontend_url=_settings.FRONTEND_URL,
+                        )
+                except Exception as _e:
+                    print(f"[PICKUP_REMINDER] Failed to email recipient: {_e}")
+
             db.add(Notification(
                 user_id=mission.customer_id,
-                title="Your Package Is Ready for Pickup",
+                title="Recipient Has Not Picked Up the Package",
                 message=(
-                    f"The package for mission #{mission.id} has arrived at the Hub and is awaiting "
-                    f"your pickup. Please collect it soon; the order will be automatically cancelled "
-                    f"3 days after arriving at the Hub."
+                    f"The package for mission #{mission.id} is waiting at the destination Hub. "
+                    f"We have reminded the recipient by email. The order will be automatically cancelled "
+                    f"5 days after arriving at the Hub if it is not picked up."
                 ),
                 notifications_type=NotificationType.MISSION_STATUS,
                 reference_id=PICKUP_REMINDER_REF,
@@ -450,6 +476,28 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
 
 # ── Hằng số cho Aging Priority ──────────────────────────────────────
 from app.modules.missions.models import DeliveryMode as _DeliveryMode
+
+# Mốc 3 giờ kể từ lúc đặt đơn: đơn NORMAL chưa có mission -> Aging Priority.
+# Dùng chung cho run_aging_priority_watcher, run_deadline_alert_watcher, run_critical_order_notifier.
+AGING_PRIORITY_AFTER = timedelta(hours=3)
+AGING_REF_PREFIX = "AGING_PRIORITY"
+
+
+def _effective_aging_deadline(order) -> datetime | None:
+    """aging_deadline đã lưu, hoặc created_at + 3h (đơn NORMAL cũ chưa có aging_deadline)."""
+    if getattr(order, "aging_deadline", None):
+        return order.aging_deadline
+    if order.delivery_mode == _DeliveryMode.NORMAL and order.created_at:
+        return order.created_at + AGING_PRIORITY_AFTER
+    return None
+
+
+def _is_aging_priority(order, now: datetime) -> bool:
+    """Đơn đang ở diện Aging Priority (đã gắn cờ, hoặc đã qua mốc 3h)."""
+    if order.is_aging_priority:
+        return True
+    deadline = _effective_aging_deadline(order)
+    return bool(deadline and deadline <= now and order.delivery_mode == _DeliveryMode.NORMAL)
 
 
 async def run_aging_priority_watcher(db: AsyncSession):
@@ -478,8 +526,10 @@ async def run_aging_priority_watcher(db: AsyncSession):
                     OrderStatus.AT_HUB,
                 ]),
                 Order.is_aging_priority == False,     # noqa: E712
-                Order.aging_deadline.isnot(None),
-                Order.aging_deadline <= now,
+                or_(
+                    Order.aging_deadline <= now,
+                    and_(Order.aging_deadline.is_(None), Order.created_at <= now - AGING_PRIORITY_AFTER),
+                ),
             )
         )
     )
@@ -502,6 +552,7 @@ async def run_aging_priority_watcher(db: AsyncSession):
         # Nâng cấp lên Aging Priority
         order.is_aging_priority = True
         order.updated_at = now
+        ref_id = f"{AGING_REF_PREFIX}_{order.id}"
 
         # Notify Customer
         if order.customer_id:
@@ -509,11 +560,11 @@ async def run_aging_priority_watcher(db: AsyncSession):
                 user_id=order.customer_id,
                 title="Your Order Has Been Prioritized",
                 message=(
-                    f"Order #{order.id} has been upgraded to Aging Priority to ensure "
-                    f"delivery within your committed time window."
+                    f"Order #{order.id} has been waiting 3 hours without a flight, so it has been "
+                    f"upgraded to Aging Priority to be scheduled as soon as possible."
                 ),
                 notifications_type=NotificationType.MISSION_STATUS,
-                reference_id=str(order.id),
+                reference_id=ref_id,
                 created_at=now,
             ))
 
@@ -523,12 +574,12 @@ async def run_aging_priority_watcher(db: AsyncSession):
                 user_id=op_id,
                 title="Aging Priority: Urgent Flight Scheduling Required",
                 message=(
-                    f"Order #{order.id} (NORMAL mode) has reached Aging Priority. "
+                    f"Order #{order.id} (NORMAL mode) has waited 3 hours and reached Aging Priority. "
                     f"Delivery deadline: {order.estimated_window_end.strftime('%H:%M %d/%m') if order.estimated_window_end else 'N/A'}. "
                     f"Please schedule a mission immediately to avoid SLA breach."
                 ),
                 notifications_type=NotificationType.MISSION_STATUS,
-                reference_id=str(order.id),
+                reference_id=ref_id,
                 created_at=now,
             ))
 
@@ -611,14 +662,19 @@ async def run_critical_order_notifier(db: AsyncSession):
         overdue_mins = round((now - order.estimated_window_end).total_seconds() / 60.0, 0)
         d_mode = order.delivery_mode.value if hasattr(order.delivery_mode, "value") else str(order.delivery_mode or "UNKNOWN")
 
+        aging = _is_aging_priority(order, now)
+        aging_tag = " [AGING PRIORITY]" if aging else ""
+
         # Notify Operators
         for op_id in operator_ids:
             db.add(Notification(
                 user_id=op_id,
-                title=f"CRITICAL — Order #{order.id} overdue by {int(overdue_mins)} mins",
+                title=f"CRITICAL{aging_tag} — Order #{order.id} overdue by {int(overdue_mins)} mins",
                 message=(
                     f"Order #{order.id} ({d_mode}) is overdue for delivery by {int(overdue_mins)} mins "
-                    f"with no Mission assigned. Schedule a flight immediately!"
+                    f"with no Mission assigned."
+                    + (" It passed the 3-hour mark and is already at Aging Priority." if aging else "")
+                    + " Schedule a flight immediately!"
                 ),
                 notifications_type=NotificationType.MISSION_STATUS,
                 mission_id=str(order.id),
@@ -633,7 +689,8 @@ async def run_critical_order_notifier(db: AsyncSession):
                 title="Your Order Is Delayed",
                 message=(
                     f"Your order #{order.id} is taking longer than expected. "
-                    f"Our team is handling this urgently and will update you as soon as possible."
+                    + ("It has already been given Aging Priority. " if aging else "")
+                    + "Our team is handling this urgently and will update you as soon as possible."
                 ),
                 notifications_type=NotificationType.MISSION_STATUS,
                 mission_id=str(order.id),
@@ -716,7 +773,9 @@ async def run_deadline_alert_watcher(db: AsyncSession):
         if slack_mins > 60 or slack_mins <= 0:
             continue
 
-        priority_level = "HIGH" if slack_mins <= 30 else "MEDIUM"
+        aging = _is_aging_priority(order, now)
+        # Đơn đã qua mốc 3h (Aging Priority) luôn được coi là HIGH
+        priority_level = "HIGH" if (slack_mins <= 30 or aging) else "MEDIUM"
         d_mode = order.delivery_mode.value if hasattr(order.delivery_mode, "value") else str(order.delivery_mode or "UNKNOWN")
         ref_id = f"{DEADLINE_ALERT_REF_PREFIX}_{order.id}"
 
@@ -741,9 +800,10 @@ async def run_deadline_alert_watcher(db: AsyncSession):
         for op_id in operator_ids:
             db.add(Notification(
                 user_id=op_id,
-                title=f"[{priority_level}] Order #{order.id} nearing deadline ({slack_str})",
+                title=f"[{priority_level}]{' [AGING PRIORITY]' if aging else ''} Order #{order.id} nearing deadline ({slack_str})",
                 message=(
-                    f"Order #{order.id} ({d_mode}) has no Mission yet. "
+                    f"Order #{order.id} ({d_mode}) has no Mission yet"
+                    f"{' and has passed the 3-hour mark (Aging Priority)' if aging else ''}. "
                     f"{slack_str} remaining before the dispatch deadline. "
                     f"Committed ETA: {eta_str}. Please schedule immediately!"
                 ),
@@ -753,5 +813,70 @@ async def run_deadline_alert_watcher(db: AsyncSession):
             ))
         # NOTE: Deadline alert is Operator-only — Technician notifications
         # are sent when a Mission is actually scheduled or drone arrives.
+
+    await db.commit()
+
+
+# ── Nhắc khách mang hàng tới Hub đúng hạn bàn giao (handover deadline) ───────────
+HANDOVER_REMINDER_REF_PREFIX = "HANDOVER_REMINDER"
+HANDOVER_REMINDER_WINDOW = timedelta(minutes=60)   # nhắc khi còn <= 60 phút tới hạn bàn giao
+
+
+def _compute_handover_deadline(order) -> datetime | None:
+    """handover_deadline: EXPRESS = created+3h, NORMAL = created+3h, SCHEDULED = requested-3h (VN naive)."""
+    from app.modules.missions.models import DeliveryMode
+    if order.delivery_mode == DeliveryMode.EXPRESS and order.created_at:
+        return order.created_at + timedelta(hours=3)
+    if order.delivery_mode == DeliveryMode.NORMAL and order.created_at:
+        return order.created_at + timedelta(hours=3)
+    if order.delivery_mode == DeliveryMode.SCHEDULED and order.requested_delivery_at:
+        return order.requested_delivery_at.replace(tzinfo=None) - timedelta(hours=3)
+    return None
+
+
+async def run_handover_reminder_watcher(db: AsyncSession):
+    """
+    Worker: nhắc Customer (sender) mang hàng tới Hub gửi đúng giờ theo handover deadline.
+    Chỉ nhắc đơn đã thanh toán, đang AWAITING_DROP_OFF, còn <= 60 phút tới hạn. Mỗi đơn nhắc 1 lần.
+    """
+    from app.modules.missions.models import Order, OrderStatus
+
+    now = get_vn_naive_datetime()
+    result = await db.execute(
+        select(Order).where(Order.status == OrderStatus.AWAITING_DROP_OFF)
+    )
+    orders = result.scalars().all()
+    if not orders:
+        return
+
+    for order in orders:
+        if not order.customer_id:
+            continue
+        deadline = _compute_handover_deadline(order)
+        if deadline is None:
+            continue
+        remaining = deadline - now
+        if remaining > HANDOVER_REMINDER_WINDOW or remaining <= timedelta(0):
+            continue
+
+        ref_id = f"{HANDOVER_REMINDER_REF_PREFIX}_{order.id}"
+        existing = await db.execute(
+            select(Notification.id).where(Notification.reference_id == ref_id).limit(1)
+        )
+        if existing.scalar_one_or_none():
+            continue
+
+        db.add(Notification(
+            user_id=str(order.customer_id),
+            title=f"Please drop off Order #{order.id} at the Hub on time",
+            message=(
+                f"Order #{order.id} must be handed over at the origin Hub before "
+                f"{deadline.strftime('%H:%M %d/%m/%Y')} ({max(int(remaining.total_seconds() // 60), 1)} minutes left). "
+                f"Late drop-off may delay or cancel your flight."
+            ),
+            notifications_type=NotificationType.MISSION_STATUS,
+            reference_id=ref_id,
+            created_at=now,
+        ))
 
     await db.commit()

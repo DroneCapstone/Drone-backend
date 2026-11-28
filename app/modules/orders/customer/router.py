@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, func
 from datetime import datetime, timedelta, timezone
@@ -188,7 +188,7 @@ async def estimate_order(
     elif body.delivery_mode == DeliveryMode.NORMAL:
         # NORMAL: SLA 4h — hệ thống tự lập lịch, FE không cần gửi requested_delivery_at.
         NORMAL_SLA_HOURS = 4
-        handover_deadline = now + timedelta(hours=2)          # khách phải bàn giao hàng trong 2h
+        handover_deadline = now + timedelta(hours=3)          # khách phải bàn giao hàng trong 3h
         estimated_departure = handover_deadline + timedelta(minutes=30)
         estimated_arrival = estimated_departure + timedelta(minutes=flight_mins)
     else:
@@ -286,7 +286,8 @@ async def create_order(
         NORMAL_SLA_HOURS = 4
         window_start = now + extra_wait_td
         window_end   = now + timedelta(hours=NORMAL_SLA_HOURS) + extra_wait_td
-        order_aging_deadline = window_end - timedelta(hours=1)
+        # Mốc 3 giờ: sau 3h kể từ lúc đặt đơn mà chưa có mission -> nâng Aging Priority + báo Customer & Operator
+        order_aging_deadline = now + timedelta(hours=3)
     else:  # SCHEDULED
         if not req_at_naive:
             raise HTTPException(status_code=400, detail="requested_delivery_at is required for SCHEDULED mode.")
@@ -487,6 +488,7 @@ _CANCELLATION_REASONS = [
     "price_too_high",
     "found_alternative",
     "delivery_too_slow",
+    "changed_hub",   # Đổi Hub: hủy đơn đã trả tiền để đặt lại với Hub mới (hoàn 100%)
     "other",
 ]
 
@@ -506,6 +508,7 @@ class CancelOrderRequest(BaseModel):
 async def cancel_order_with_reason(
     order_id: str,
     body: CancelOrderRequest,
+    background_tasks: BackgroundTasks,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ):
@@ -529,12 +532,17 @@ async def cancel_order_with_reason(
         raise HTTPException(status_code=404, detail="Order not found")
     if str(order.customer_id) != str(current_user.id):
         raise HTTPException(status_code=403, detail="Not your order")
-    if order.payment_status == PaymentStatus.PAID:
-        raise HTTPException(
-            status_code=400,
-            detail="Paid orders cannot be cancelled directly. Contact support for a refund."
-        )
-    if order.status != OrderStatus.PENDING:
+    is_paid = order.payment_status == PaymentStatus.PAID
+    if is_paid:
+        # Đã thanh toán: chỉ hủy + hoàn tiền khi chưa mang hàng ra Hub (AWAITING_DROP_OFF)
+        if order.status != OrderStatus.AWAITING_DROP_OFF:
+            raise HTTPException(
+                status_code=400,
+                detail="Paid orders can only be cancelled and refunded before the package is dropped off at the Hub. Contact support."
+            )
+        if not order.payment_order_code:
+            raise HTTPException(status_code=400, detail="Order has no payment information to refund. Contact support.")
+    elif order.status != OrderStatus.PENDING:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot cancel order in '{order.status.value}' status. Only PENDING orders can be cancelled."
@@ -560,6 +568,25 @@ async def cancel_order_with_reason(
     if body.note:
         full_reason = f"{body.reason}: {body.note.strip()}"
 
+    refund_amount = None
+    if is_paid:
+        # Hoàn tiền toàn bộ qua PayOS; lỗi PayOS thì không hủy đơn
+        from app.modules.payments.router import execute_order_refund
+        refund_amount = order.delivery_fee or 0
+        if refund_amount <= 0:
+            raise HTTPException(status_code=400, detail="Refund amount must be greater than 0")
+        refund_type = "HUB_CHANGE" if body.reason == "changed_hub" else "CUSTOMER_CANCEL"
+        try:
+            await execute_order_refund(
+                db, order, refund_amount, f"Customer cancelled: {full_reason}",
+                initiated_by="Customer cancellation",
+                refund_type=refund_type,
+            )
+        except Exception as _re:
+            await db.rollback()
+            print(f"[CUSTOMER CANCEL REFUND ERROR] {_re}")
+            raise HTTPException(status_code=400, detail=f"Refund failed: {_re}")
+
     order.status = OrderStatus.CANCELLED
     order.cancelled_at = now
     order.cancellation_reason = full_reason
@@ -584,11 +611,19 @@ async def cancel_order_with_reason(
 
     await db.commit()
 
+    if refund_amount is not None:
+        from app.modules.payments.router import send_refund_confirmation_email
+        await send_refund_confirmation_email(
+            background_tasks, db, order, refund_amount, f"Customer cancelled: {full_reason}",
+            refund_type=refund_type,
+        )
+
     return {
-        "message": "Order cancelled successfully.",
+        "message": "Order cancelled and refunded successfully." if refund_amount is not None else "Order cancelled successfully.",
         "order_id": order_id,
         "reason": full_reason,
         "cancelled_at": now.isoformat(),
+        "refund_amount": refund_amount,
     }
 
 

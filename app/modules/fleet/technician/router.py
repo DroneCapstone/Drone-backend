@@ -960,12 +960,12 @@ async def confirm_arrival(
                         from app.modules.system.models import Notification as _Notif, NotificationType as _NT
                         db.add(_Notif(
                             user_id=order_obj.customer_id,
-                            title="Drone Arrived at Hub — Your Package Is Ready!",
+                            title=f"Order #{order_obj.id} Delivered to Destination Hub",
                             message=(
                                 f"Your order #{order_obj.id} has been delivered by drone to "
                                 f"{hub_name or 'the destination hub'}. "
-                                f"Please pick up your package at your earliest convenience. "
-                                f"Packages are stored for up to 3 days."
+                                f"The recipient has been notified by email to pick up the package "
+                                f"(held for up to 5 days)."
                             ),
                             notifications_type=_NT.MISSION_STATUS,
                             reference_id=f"DRONE_ARRIVED_{mission.id}",
