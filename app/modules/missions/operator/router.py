@@ -4370,8 +4370,173 @@ async def get_eligible_batteries_for_mission_planning(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# ORDER CONSOLIDATION / PIGGYBACKING (GOM ĐƠN / GHÉP ĐƠN)
+# ORDER CONSOLIDATION / PIGGYBACKING (GOM ĐƠN TẠI RELAY HUB + PHÂN TÍCH NĂNG LƯỢNG)
 # ══════════════════════════════════════════════════════════════════════════════
+
+async def _resolve_route_relay_context(
+    db: AsyncSession,
+    primary_order_id: str,
+    drone_id: Optional[Union[str, int]] = None,
+    route_id: Optional[str] = None,
+    battery_id: Optional[str] = None,
+    explicit_relay_hub_ids: Optional[list[int]] = None,
+    explicit_legs_detail: Optional[list[Any]] = None,
+) -> tuple[list[int], list[dict[str, Any]], dict[int, float], Optional[float]]:
+    """
+    Trích xuất (relay_hub_ids, route_legs, leg_battery_energy_map, default_battery_energy_wh)
+    cho tuyến bay đã chọn từ:
+      1. `explicit_legs_detail` (nếu FE gửi trực tiếp legs_detail)
+      2. `_ROUTE_ANALYSIS_CACHE` (tức thì 0ms ngay sau bước /mission-planning/analyze)
+      3. `compute_mission_routes_internal` (fallback khi cache hết hạn)
+    """
+    primary_order = await db.get(Order, str(primary_order_id).strip())
+    if not primary_order:
+        raise HTTPException(status_code=404, detail=f"Order '{primary_order_id}' not found")
+
+    all_hubs = await get_all_hubs_cached(db)
+    hub_by_id = {h.id: h for h in all_hubs}
+    hub_by_key: dict[str, int] = {}
+    for h in all_hubs:
+        if h.code:
+            hub_by_key[h.code.strip().upper()] = int(h.id)
+        if h.name:
+            hub_by_key[h.name.strip().upper()] = int(h.id)
+
+    route_legs: list[dict[str, Any]] = []
+    leg_bat_wh_map: dict[int, float] = {}
+    default_bat_wh: Optional[float] = None
+
+    # 1. Nếu FE truyền sẵn legs_detail
+    if explicit_legs_detail:
+        bat_ids = [
+            str(getattr(lg, "battery_id", None) or "").strip()
+            for lg in explicit_legs_detail
+            if getattr(lg, "battery_id", None)
+        ]
+        bat_map: dict[str, Battery] = {}
+        if bat_ids:
+            for b in (await db.execute(select(Battery).where(Battery.id.in_(bat_ids)))).scalars().all():
+                bat_map[b.id] = b
+        for idx, lg in enumerate(explicit_legs_detail):
+            f_id = getattr(lg, "from_hub_id", None) or hub_by_key.get(str(getattr(lg, "from_hub", "") or "").strip().upper())
+            t_id = getattr(lg, "to_hub_id", None) or hub_by_key.get(str(getattr(lg, "to_hub", "") or "").strip().upper())
+            b_id = str(getattr(lg, "battery_id", None) or "").strip() or None
+            b_wh = None
+            if b_id and b_id in bat_map:
+                _, _, b_wh = _compute_battery_energy_wh(bat_map[b_id])
+                leg_bat_wh_map[idx] = b_wh
+            route_legs.append({
+                "from_hub_id": f_id,
+                "to_hub_id": t_id,
+                "distance_km": float(getattr(lg, "distance_km", 0.0) or 0.0),
+                "energy_wh": float(getattr(lg, "energy_wh", 0.0) or 0.0),
+                "battery_id": b_id,
+                "battery_energy_wh": b_wh,
+            })
+
+    # 2. Tìm trong _ROUTE_ANALYSIS_CACHE (0ms ngay sau Analyze)
+    if not route_legs:
+        now_mono = time.monotonic()
+        matched_schema = None
+        matched_raw = None
+        for key, entry in list(_ROUTE_ANALYSIS_CACHE.items()):
+            cached_at, cached_schemas, cached_raw = entry
+            if (now_mono - cached_at) > _ROUTE_ANALYSIS_CACHE_TTL_SEC:
+                continue
+            if str(key[0]) != str(primary_order.id):
+                continue
+            if drone_id is not None and key[1] is not None and str(key[1]) != str(drone_id).strip():
+                continue
+            for s, d in zip(cached_schemas, cached_raw):
+                if route_id and s.routeId == route_id:
+                    matched_schema, matched_raw = s, d
+                    break
+            if matched_raw:
+                break
+            if not route_id and cached_schemas:
+                for s, d in zip(cached_schemas, cached_raw):
+                    if s.recommended and s.feasible:
+                        matched_schema, matched_raw = s, d
+                        break
+                if matched_raw:
+                    break
+
+        # 3. Fallback tính lại route khi cache trống và không truyền explicit_relay_hub_ids
+        if not matched_raw and not explicit_relay_hub_ids and drone_id is not None:
+            r_schemas, r_raws = await compute_mission_routes_internal(
+                db=db,
+                order=primary_order,
+                drone_id=drone_id,
+                battery_id=battery_id,
+                strict_battery=False,
+            )
+            for s, d in zip(r_schemas, r_raws):
+                if route_id and s.routeId == route_id:
+                    matched_schema, matched_raw = s, d
+                    break
+            if not matched_raw and r_schemas:
+                for s, d in zip(r_schemas, r_raws):
+                    if s.recommended and s.feasible:
+                        matched_schema, matched_raw = s, d
+                        break
+                if not matched_raw:
+                    matched_schema, matched_raw = r_schemas[0], r_raws[0]
+
+        if matched_raw:
+            raw_legs = matched_raw.get("legs_detail") or []
+            if matched_schema and getattr(matched_schema, "assignedBatteryEnergyWh", None):
+                default_bat_wh = float(matched_schema.assignedBatteryEnergyWh)
+            bat_ids_needed = [
+                str(lg.get("battery_id")).strip()
+                for lg in raw_legs
+                if lg.get("battery_id")
+            ]
+            if matched_schema and getattr(matched_schema, "assignedBatteryId", None):
+                bat_ids_needed.append(str(matched_schema.assignedBatteryId).strip())
+            bat_map_c: dict[str, Battery] = {}
+            if bat_ids_needed:
+                for b in (await db.execute(select(Battery).where(Battery.id.in_(list(set(bat_ids_needed)))))).scalars().all():
+                    bat_map_c[b.id] = b
+            for idx, lg in enumerate(raw_legs):
+                b_id = str(lg.get("battery_id") or "").strip() or (
+                    str(matched_schema.assignedBatteryId).strip()
+                    if idx == 0 and matched_schema and getattr(matched_schema, "assignedBatteryId", None)
+                    else None
+                )
+                b_wh = None
+                if b_id and b_id in bat_map_c:
+                    _, _, b_wh = _compute_battery_energy_wh(bat_map_c[b_id])
+                    leg_bat_wh_map[idx] = b_wh
+                elif idx == 0 and default_bat_wh:
+                    b_wh = default_bat_wh
+                    leg_bat_wh_map[idx] = b_wh
+                route_legs.append({
+                    "from_hub_id": lg.get("from_hub_id"),
+                    "to_hub_id": lg.get("to_hub_id"),
+                    "distance_km": float(lg.get("distance_km") or 0.0),
+                    "energy_wh": float(lg.get("energy_wh") or 0.0),
+                    "speed": float(getattr(matched_schema, "flight_speed_mps", None) or 10.0),
+                    "altitude": float(getattr(matched_schema, "flight_altitude_m", None) or 50.0),
+                    "battery_id": b_id,
+                    "battery_energy_wh": b_wh,
+                })
+
+    # Trích danh sách Relay Hub trung gian (bỏ Hub xuất phát đầu & Hub đích cuối)
+    relay_hub_ids: list[int] = []
+    if explicit_relay_hub_ids:
+        relay_hub_ids = [
+            int(h) for h in explicit_relay_hub_ids
+            if h is not None and int(h) not in (primary_order.origin_hub_id, primary_order.destination_hub_id)
+        ]
+    elif len(route_legs) >= 2:
+        for lg in route_legs[:-1]:
+            th = lg.get("to_hub_id")
+            if th is not None and int(th) not in (primary_order.origin_hub_id, primary_order.destination_hub_id):
+                if int(th) not in relay_hub_ids:
+                    relay_hub_ids.append(int(th))
+
+    return relay_hub_ids, route_legs, leg_bat_wh_map, default_bat_wh
+
 
 @router.post("/bundle/candidates-pre-analyze", summary="[Luồng 1 - Pre-Analyze] Lấy danh sách đơn có thể gộp trước khi analyze")
 async def get_bundle_candidates_pre_analyze(
@@ -4381,45 +4546,79 @@ async def get_bundle_candidates_pre_analyze(
 ):
     """
     **[Luồng 1 - Pre-Analyze Consolidation]**
-    Trả về danh sách các đơn hàng khả dụng tại cùng Hub xuất phát & Hub đích để Operator gom đơn trước.
-    Kèm gợi ý dòng Drone (Swift, Falcon, Eagle) phù hợp với tổng tải trọng.
+    Trả về danh sách các đơn hàng khả dụng tại Relay Hub (nếu truyền `relayHubIds`) hoặc cùng tuyến.
     """
     return await get_pre_analyze_bundle_candidates(db, request.orderId)
 
 
-@router.post("/bundle/validate-pre-analyze", summary="[Luồng 1 & 2] Xác thực gói đơn hàng gộp trước khi lập lộ trình hoặc tạo mission")
+@router.post("/bundle/validate-pre-analyze", summary="[Luồng 1 & 2] Xác thực gói đơn hàng gộp tại Relay Hub (Payload + Energy)")
 async def validate_bundle_orders_endpoint(
     request: ValidateBundleRequest,
     user: CurrentUser = Depends(allow_operator),
     db: AsyncSession = Depends(get_async_db),
 ):
     """
-    Xác thực tập hợp đơn hàng định gộp chung một chuyến bay:
-    - Kiểm tra cùng Hub gửi và nhận.
-    - Kiểm tra trạng thái AT_HUB & PAID.
-    - Kiểm tra tổng tải trọng <= tải trọng tối đa của Drone (nếu có chọn Drone).
+    Xác thực tập hợp đơn hàng định gộp chung một chuyến bay (Relay-Hub-Only):
+    - Kiểm tra mọi đơn phụ nằm tại Relay Hub của tuyến và có cùng Hub đích cuối cùng.
+    - Kiểm tra trạng thái AT_HUB & không nằm trong mission active.
+    - Kiểm tra tổng tải trọng <= tải trọng tối đa của Drone.
+    - Kiểm tra năng lượng AI theo từng chặng (ngưỡng an toàn pin 80%).
     """
-    return await validate_bundle_orders(db, request.orderIds, request.droneId)
+    relay_hub_ids: list[int] = []
+    route_legs: list[dict[str, Any]] = []
+    leg_bat_wh_map: dict[int, float] = {}
+    default_bat_wh: Optional[float] = None
+    if request.orderIds:
+        relay_hub_ids, route_legs, leg_bat_wh_map, default_bat_wh = await _resolve_route_relay_context(
+            db=db,
+            primary_order_id=request.orderIds[0],
+            drone_id=request.droneId,
+            route_id=request.routeId,
+            explicit_relay_hub_ids=request.relayHubIds,
+            explicit_legs_detail=request.legs_detail,
+        )
+    return await validate_bundle_orders(
+        db=db,
+        order_ids=request.orderIds,
+        drone_id=request.droneId,
+        relay_hub_ids=relay_hub_ids,
+        route_legs=route_legs,
+        leg_battery_energy_map=leg_bat_wh_map,
+        default_battery_energy_wh=default_bat_wh,
+    )
 
 
-@router.post("/bundle/candidates-post-analyze", summary="[Luồng 2 - Post-Analyze] Hiển thị đơn có thể ghép thêm vào Drone và tuyến đã chọn")
+@router.post("/bundle/candidates-post-analyze", summary="[Luồng 2 - Post-Analyze] Hiển thị đơn có thể gộp TẠI RELAY HUB (kèm kiểm tra Payload & Energy)")
 async def get_bundle_candidates_post_analyze(
     request: PostAnalyzeBundleCandidatesRequest,
     user: CurrentUser = Depends(allow_operator),
     db: AsyncSession = Depends(get_async_db),
 ):
     """
-    **[Luồng 2 - Post-Analyze Consolidation / Piggybacking]**
-    Sau khi Operator đã chọn đơn chính & Drone và chạy Analyze:
-    - Tính tải trọng còn dư của Drone = payload_capacity - primary_order.payload.
-    - Tìm và hiển thị các đơn hàng cùng tuyến có thể gộp thêm mà không vượt quá tải trọng còn lại.
-    - Cho phép Operator chọn thêm đơn và tạo Mission trực tiếp mà không cần chạy lại vòng lặp analyze.
+    **[Luồng 2 - Post-Analyze Consolidation / Relay-Hub Piggybacking]**
+    Sau khi Operator đã chọn đơn chính, Drone và tuyến bay nhiều chặng (`A -> B -> C`):
+    - Chỉ tìm các đơn hàng đang `AT_HUB` tại các **Relay Hub trung gian** (`B`, ...) hướng về **cùng Hub đích cuối cùng** (`C`).
+    - Nếu tuyến bay thẳng không có Relay Hub -> không có ứng viên gộp.
+    - Kiểm tra ĐỒNG THỜI cả **tải trọng còn dư** lẫn **năng lượng AI theo từng chặng** (ngưỡng an toàn pin 80%).
     """
+    relay_hub_ids, route_legs, leg_bat_wh_map, default_bat_wh = await _resolve_route_relay_context(
+        db=db,
+        primary_order_id=request.orderId,
+        drone_id=request.droneId,
+        route_id=request.routeId,
+        battery_id=request.batteryId,
+        explicit_relay_hub_ids=request.relayHubIds,
+        explicit_legs_detail=request.legs_detail,
+    )
     return await get_post_analyze_bundle_candidates(
         db=db,
         primary_order_id=request.orderId,
         drone_id=request.droneId,
         route_id=request.routeId,
+        relay_hub_ids=relay_hub_ids,
+        route_legs=route_legs,
+        leg_battery_energy_map=leg_bat_wh_map,
+        default_battery_energy_wh=default_bat_wh,
     )
 
 @router.post("/mission-planning/analyze", response_model=MissionPlanningAnalyzeResponse)
@@ -5182,25 +5381,22 @@ async def _create_mission_internal(
         if first_leg_bat:
             requested_battery_id = str(first_leg_bat).strip() or None
 
-    # Kiểm tra và xử lý ghép đơn (Order Consolidation / Piggybacking) nếu có truyền bundledOrderIds
+    # Nạp các đơn gộp phụ (nếu có truyền bundledOrderIds) — kiểm tra đầy đủ Relay Hub + Payload + Energy sau khi có danh sách chặng `legs`
     bundled_ids = [str(x).strip() for x in (request.bundledOrderIds or []) if str(x).strip() and str(x).strip() != clean_order_id]
     all_mission_order_ids = [clean_order_id] + bundled_ids
     total_bundle_payload = float(order.payload_kg or 0.0)
     total_delivery_fee = float(order.delivery_fee or 0.0)
     bundled_order_objs = [order]
+    relay_pickup_map: dict[str, dict[str, Any]] = {}
 
     if bundled_ids:
-        val_res = await validate_bundle_orders(db, all_mission_order_ids, request.droneId)
-        if not val_res["is_valid"]:
-            raise HTTPException(status_code=400, detail=val_res["message"])
-        total_bundle_payload = val_res["total_payload_kg"]
-        total_delivery_fee = val_res["total_delivery_fee"]
-        if bundled_ids:
-            b_res = await db.execute(select(Order).where(Order.id.in_(bundled_ids)))
-            b_by_id = {b.id: b for b in b_res.scalars().all()}
-            for bid in bundled_ids:
-                if bid in b_by_id:
-                    bundled_order_objs.append(b_by_id[bid])
+        b_res = await db.execute(select(Order).where(Order.id.in_(bundled_ids)))
+        b_by_id = {b.id: b for b in b_res.scalars().all()}
+        for bid in bundled_ids:
+            if bid in b_by_id:
+                bundled_order_objs.append(b_by_id[bid])
+                total_bundle_payload = round(total_bundle_payload + float(b_by_id[bid].payload_kg or 0.0), 2)
+                total_delivery_fee = round(total_delivery_fee + float(b_by_id[bid].delivery_fee or 0.0), 2)
 
     compat_models_map = await get_compatible_battery_models_map(db)
     reserved_bat_ids, _ = _parse_reserved_and_holds_rows(
@@ -5422,8 +5618,62 @@ async def _create_mission_internal(
     duration_min = selected_schema.predictedDurationMin if selected_schema else 0
     route_str = selected_schema.route_string if selected_schema else ""
 
+    # ── Xác thực chính thức Relay-Hub-Only + Payload + Năng lượng AI từng chặng khi có bundledOrderIds ──
+    if bundled_ids:
+        route_relay_hub_ids = [
+            int(lg["to_hub_id"])
+            for lg in legs[:-1]
+            if lg.get("to_hub_id") is not None
+            and int(lg["to_hub_id"]) not in (eff_origin_hub_id or order.origin_hub_id, order.destination_hub_id)
+        ]
+        leg_bat_wh_for_val: dict[int, float] = {}
+        _, _, orig_bat_wh_val = _compute_battery_energy_wh(assigned_battery)
+        leg_bat_wh_for_val[0] = orig_bat_wh_val
+        for idx_l, lg_l in enumerate(legs):
+            if idx_l == 0:
+                continue
+            r_hid = lg_l.get("from_hub_id")
+            r_hcode = lg_l.get("from_hub_code") or str(r_hid)
+            cand_b = None
+            if request.relay_battery_ids:
+                cand_b = request.relay_battery_ids.get(str(r_hid)) or request.relay_battery_ids.get(str(r_hcode))
+            if not cand_b and request.legs_detail and idx_l < len(request.legs_detail):
+                cand_b = getattr(request.legs_detail[idx_l], "battery_id", None)
+            if not cand_b:
+                cand_b = lg_l.get("battery_id")
+            if cand_b and str(cand_b).strip() in battery_by_id:
+                _, _, r_wh = _compute_battery_energy_wh(battery_by_id[str(cand_b).strip()])
+                leg_bat_wh_for_val[idx_l] = r_wh
+
+        val_res = await validate_bundle_orders(
+            db=db,
+            order_ids=all_mission_order_ids,
+            drone_id=assigned_drone_id,
+            strict_payment=True,
+            relay_hub_ids=route_relay_hub_ids,
+            route_legs=legs,
+            leg_battery_energy_map=leg_bat_wh_for_val,
+            default_battery_energy_wh=orig_bat_wh_val,
+        )
+        if not val_res["is_valid"]:
+            raise HTTPException(status_code=400, detail=val_res["message"])
+        total_bundle_payload = val_res["total_payload_kg"]
+        total_delivery_fee = val_res["total_delivery_fee"]
+        relay_pickup_map = val_res.get("relay_pickup_map") or {}
+        e_eval = val_res.get("energy_analysis") or {}
+        if e_eval.get("bundled_total_energy_wh"):
+            total_energy_wh = float(e_eval["bundled_total_energy_wh"])
+        for pe in e_eval.get("per_leg_energy") or []:
+            l_idx = int(pe["leg_sequence"]) - 1
+            if 0 <= l_idx < len(legs):
+                legs[l_idx]["energy_wh"] = float(pe["bundled_energy_wh"])
+
     from app.modules.missions.bundle_service import build_bundled_orders_checkpoint_entry
-    bundled_orders_entry = build_bundled_orders_checkpoint_entry(order.id, all_mission_order_ids)
+    bundled_orders_entry = build_bundled_orders_checkpoint_entry(
+        order.id,
+        all_mission_order_ids,
+        relay_pickup_map=relay_pickup_map,
+    )
     initial_checkpoints = [e for e in (route_override_entry, bundled_orders_entry) if e]
 
     # 1. Tạo bản ghi Mission (dùng eff_origin_hub_id để đồng bộ Hub xuất phát khi Replan, vẫn giữ nguyên order.origin_hub_id)

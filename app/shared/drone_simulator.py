@@ -325,13 +325,22 @@ async def _find_nearest_active_hub(
     return best_hub
 
 
-async def _consume_db_first_flight_incident_flag(mission_id: str, total_points: int) -> Optional[dict]:
+async def _consume_db_first_flight_incident_flag(
+    mission_id: str,
+    total_points: int,
+    is_final_leg: bool = True,
+) -> Optional[dict]:
     """
     Kiểm tra và tiêu thụ 1 lần duy nhất cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs`
-    (được nạp bởi `reset_db_for_defense.py`). Nhờ lưu trong DB nên bền vững qua restart server,
-    chuyến bay demo đầu tiên sau khi clear sẽ tự động kích hoạt Incident đầy đủ thông tin rồi
-    tự động tắt để mọi chuyến bay tiếp theo thành công 100%.
+    (được nạp bởi `reset_db_for_defense.py`).
+    - Chỉ kích hoạt ở chặng cuối sắp tới Hub đích (`is_final_leg=True`, ~85% chặng bay).
+    - Mặc định kịch bản: `FAILSAFE_RTH` + `PROPELLER_DAMAGE` (hư cánh nhưng vẫn bay an toàn
+      về đáp tại Hub gần nhất = Hub đích).
+    - Sau khi tiêu thụ 1 lần, các chuyến bay tiếp theo tự động thành công 100%.
     """
+    if not is_final_leg:
+        return None
+
     from app.modules.system.models import SystemLog
 
     async with AsyncSessionLocal() as db:
@@ -352,17 +361,20 @@ async def _consume_db_first_flight_incident_flag(mission_id: str, total_points: 
                 return None
 
             details = dict(row.details_json or {})
-            armed_type = str(details.get("incident_type") or "DISCONNECT_CRASH").strip().upper()
+            armed_type = str(details.get("incident_type") or "FAILSAFE_RTH").strip().upper()
             if armed_type not in VALID_INCIDENT_TYPES:
-                armed_type = "DISCONNECT_CRASH"
+                armed_type = "FAILSAFE_RTH"
             armed_severity = str(details.get("severity") or "High")
             armed_step = details.get("trigger_step")
+            trigger_ratio = float(details.get("trigger_ratio") or 0.85)
+            defect_type = str(details.get("defect_type") or "PROPELLER_DAMAGE").strip().upper()
+            force_dest_hub = bool(details.get("force_dest_hub", True))
 
             details["armed"] = False
             details["consumed_mission_id"] = str(mission_id)
             details["consumed_at"] = get_vn_datetime().isoformat()
             row.details_json = details
-            row.message = f"Consumed first-flight incident trigger on mission {mission_id} ({armed_type})."
+            row.message = f"Consumed first-flight incident trigger on mission {mission_id} ({armed_type} / {defect_type})."
             await db.commit()
 
             if total_points <= 1:
@@ -370,7 +382,7 @@ async def _consume_db_first_flight_incident_flag(mission_id: str, total_points: 
             elif armed_step is not None:
                 trigger_idx = max(0, min(total_points - 1, int(armed_step) - 1))
             else:
-                default_idx = max(simulator_config.incident_min_step, int(round(total_points * 0.65)) - 1)
+                default_idx = max(simulator_config.incident_min_step, int(round(total_points * trigger_ratio)) - 1)
                 trigger_idx = min(max(1, total_points - 2), default_idx)
 
             return {
@@ -378,6 +390,8 @@ async def _consume_db_first_flight_incident_flag(mission_id: str, total_points: 
                 "trigger_idx": trigger_idx,
                 "severity": armed_severity,
                 "incident_type": armed_type,
+                "defect_type": defect_type,
+                "force_dest_hub": force_dest_hub,
                 "source": "db_first_flight_flag",
             }
         except Exception as e:
@@ -634,10 +648,25 @@ async def _trigger_incident(
     return_hub: Hub,
     from_hub: Optional[Hub] = None,
     severity: str = "Medium",
+    defect_type: Optional[str] = None,
 ) -> None:
-    """Xử lý Failsafe chuyển hướng về Hub gần nhất (hoặc quay đầu) cho mission khi gặp sự cố, thông báo cho Operators."""
-    from app.modules.system.models import Notification, NotificationType
-    from app.shared.workers import get_operator_ids
+    """
+    Xử lý Failsafe chuyển hướng về Hub gần nhất (thường là Hub đích khi sự cố xảy ra lúc sắp tới nơi).
+    Khi `defect_type == 'PROPELLER_DAMAGE'`: ghi đầy đủ dữ liệu thời tiết Open-Meteo, mô tả hư cánh quạt
+    vẫn còn khả năng bay chậm về Hub gần nhất, MaintenanceAlert, ActivityLog & checklist kiểm tra cánh quạt.
+    """
+    from app.modules.system.models import ActivityLog, Notification, NotificationType
+    from app.modules.fleet.models import MaintenanceAlert
+    from app.shared.weather import evaluate_weather_safety, fetch_weather
+
+    weather_summary = "Weather data unavailable"
+    try:
+        w_raw = await fetch_weather(incident_lat, incident_lng)
+        if w_raw:
+            w_eval = evaluate_weather_safety(w_raw, altitude_m=40.0)
+            weather_summary = w_eval.get("weather_summary") or weather_summary
+    except Exception:
+        pass
 
     async with AsyncSessionLocal() as db:
         try:
@@ -648,8 +677,9 @@ async def _trigger_incident(
             now_tz = get_vn_datetime()
             now_naive = get_vn_naive_datetime()
             is_divert = bool(from_hub and return_hub.id != from_hub.id)
+            is_propeller = str(defect_type or "").upper() == "PROPELLER_DAMAGE"
 
-            # 1. Chuyển mission → INCIDENT_RETURN và cập nhật Hub hạ cánh khẩn cấp (nearest hub)
+            # 1. Chuyển mission → INCIDENT_RETURN và cập nhật Hub hạ cánh khẩn cấp (nearest hub = dest hub)
             mission.status = MissionStatus.INCIDENT_RETURN
             mission.handling_status = HandlingStatus.INCOMING
             mission.destination_hub_id = return_hub.id
@@ -674,38 +704,120 @@ async def _trigger_incident(
                 select(Incident).where(Incident.mission_id == str(mission_id)).limit(1)
             )
             existing_inc = inc_res.scalars().first()
-            tag = "[FAILSAFE DIVERT]" if is_divert else "[FAILSAFE RTH]"
-            action_phrase = "diverting to nearest hub" if is_divert else "returning to"
+            tag = "[PROPELLER DAMAGE — FAILSAFE DIVERT]" if is_propeller else (
+                "[FAILSAFE DIVERT]" if is_divert else "[FAILSAFE RTH]"
+            )
+            action_phrase = "safely continuing at reduced thrust to nearest hub" if is_propeller else (
+                "diverting to nearest hub" if is_divert else "returning to"
+            )
+            checklist_lines = (
+                "\nInspection Checklist:\n"
+                "✓ Inspect all propeller blades for cracks, chips, or warping\n"
+                "✓ Check propeller hub mount and locking nut torque\n"
+                "✓ Verify motor shaft balance and vibration levels\n"
+                "✓ Perform post-replacement hover stability test"
+            ) if is_propeller else ""
+
+            inc_desc = (
+                f"{tag} Propeller blade damage & abnormal vibration detected approaching {return_hub.name} "
+                f"at GPS ({incident_lat:.5f}, {incident_lng:.5f}) — Drone remains controllable and is "
+                f"{action_phrase} ({return_hub.name}). Weather (Open-Meteo): {weather_summary}.{checklist_lines}"
+                if is_propeller
+                else (
+                    f"{tag} Incident automatically detected at ({incident_lat:.5f}, {incident_lng:.5f}) — "
+                    f"Drone {action_phrase} {return_hub.name}. Weather (Open-Meteo): {weather_summary}."
+                )
+            )
+
+            inc_id = existing_inc.id if existing_inc else None
             if not existing_inc:
                 sev_enum = IncidentSeverity.HIGH if str(severity).lower() == "high" else (
                     IncidentSeverity.LOW if str(severity).lower() == "low" else IncidentSeverity.MEDIUM
                 )
-                db.add(Incident(
+                new_inc = Incident(
                     mission_id=str(mission_id),
                     drone_id=str(mission.drone_id) if mission.drone_id else None,
                     reporter_id=mission.operator_id,
                     severity=sev_enum,
-                    description=(
-                        f"{tag} Incident automatically detected at ({incident_lat:.5f}, {incident_lng:.5f}) — "
-                        f"Drone {action_phrase} {return_hub.name}."
-                    ),
+                    description=inc_desc,
                     status=IncidentStatus.OPEN,
                     reported_at=now_tz,
                     requires_technical_inspection=True,
+                )
+                db.add(new_inc)
+                await db.flush()
+                inc_id = new_inc.id
+
+            # Tạo MaintenanceAlert & ActivityLog cho kịch bản hư cánh quạt để Technician mở Work Order thay cánh
+            if is_propeller and mission.drone_id:
+                alert_desc = (
+                    f"Mission: {mission_id}\n"
+                    f"Order: {mission.order_id or 'N/A'}\n"
+                    f"Drone: {mission.drone_id}\n"
+                    f"Defect Type: PROPELLER_DAMAGE (Propeller blade crack/vibration)\n"
+                    f"Location: GPS ({incident_lat:.5f}, {incident_lng:.5f})\n"
+                    f"Landing Hub: {return_hub.name}\n"
+                    f"Weather (Open-Meteo): {weather_summary}{checklist_lines}"
+                )
+                db.add(MaintenanceAlert(
+                    drone_id=str(mission.drone_id),
+                    source="Incident",
+                    incident_id=inc_id,
+                    mission_id=str(mission_id),
+                    title=f"Propeller damage — safe landing at {return_hub.name} (Drone {mission.drone_id})",
+                    description=alert_desc[:1000],
+                    status="Pending",
+                    created_at=now_naive,
+                ))
+                db.add(ActivityLog(
+                    user_id=None,
+                    user_email="system@droneoptai.com",
+                    role="SYSTEM",
+                    action="INCIDENT_TRIGGERED",
+                    resource_type="incident",
+                    resource_id=str(inc_id) if inc_id else str(mission_id),
+                    description=inc_desc,
+                    status="warning",
+                    created_at=now_tz,
                 ))
 
-            # 2. Gửi Notification cho tất cả Operators & Admins (theo dõi chú ý trên Live-tracking)
+            # 2. Gửi Notification cho Operators, Admins và Technician tại Hub đích
             try:
                 from app.shared.workers import get_operator_and_admin_ids
-                recipient_ids = await get_operator_and_admin_ids(db)
-                notif_title = f"Failsafe {'Divert' if is_divert else 'RTH'}: Mission #{mission_id}"
-                for uid in recipient_ids:
+                from app.modules.auth.models import User as _AuthUser, ROLE_NAME_TO_ID as _ROLE_MAP
+                from app.shared.roles import UserRole as _URole
+
+                recipient_ids = list(await get_operator_and_admin_ids(db))
+                tech_role_id = _ROLE_MAP.get(_URole.TECHNICIAN)
+                if tech_role_id and return_hub.id:
+                    t_rows = (
+                        await db.execute(
+                            select(_AuthUser.id).where(
+                                _AuthUser.role_id == tech_role_id,
+                                _AuthUser.hub_id == int(return_hub.id),
+                            )
+                        )
+                    ).scalars().all()
+                    recipient_ids.extend(t_rows)
+
+                notif_title = (
+                    f"Propeller Damage Alert — Diverting to {return_hub.name} (Mission #{mission_id})"
+                    if is_propeller
+                    else f"Failsafe {'Divert' if is_divert else 'RTH'}: Mission #{mission_id}"
+                )
+                for uid in set(recipient_ids):
                     db.add(Notification(
                         user_id=uid,
                         title=notif_title,
                         message=(
-                            f"Drone #{mission.drone_id} triggered incident at ({incident_lat:.5f}, {incident_lng:.5f}). "
-                            f"Safely {action_phrase} {return_hub.name}."
+                            f"Drone #{mission.drone_id} detected propeller damage near {return_hub.name} "
+                            f"at ({incident_lat:.5f}, {incident_lng:.5f}) and is safely landing at {return_hub.name} "
+                            f"for inspection & propeller replacement."
+                            if is_propeller
+                            else (
+                                f"Drone #{mission.drone_id} triggered incident at ({incident_lat:.5f}, {incident_lng:.5f}). "
+                                f"Safely {action_phrase} {return_hub.name}."
+                            )
                         ),
                         notifications_type=NotificationType.SYSTEM_ALERT,
                         mission_id=str(mission_id),
@@ -1082,6 +1194,11 @@ async def simulate_mission_flight(mission_id: str) -> None:
                 )
                 planned_leg_energy_wh = float(pred_res.get("energy_wh", 50.0))
 
+            is_final_leg = bool(
+                mission.destination_hub_id is None
+                or to_hub.id == mission.destination_hub_id
+                or getattr(mission, "leg_destination_type", None) == "destination"
+            )
             print(
                 f"[SIMULATOR] Mission {mission_id} | Leg {leg.sequence_no}: "
                 f"{from_hub.name} → {to_hub.name} | "
@@ -1100,7 +1217,11 @@ async def simulate_mission_flight(mission_id: str) -> None:
     total_points  = len(waypoints)
     armed_incident = simulator_config.consume_next_flight_incident(total_points)
     if not armed_incident:
-        armed_incident = await _consume_db_first_flight_incident_flag(mission_id, total_points)
+        armed_incident = await _consume_db_first_flight_incident_flag(
+            mission_id,
+            total_points,
+            is_final_leg=is_final_leg,
+        )
     if armed_incident:
         print(
             f"[SIMULATOR] Chuyến bay {mission_id} nhận kịch bản incident 1 lần: "
@@ -1171,8 +1292,12 @@ async def simulate_mission_flight(mission_id: str) -> None:
                     idx = next_idx
                     continue
 
-                async with AsyncSessionLocal() as db_hub:
-                    target_hub = await _find_nearest_active_hub(db_hub, lat, lng, fallback_hub=from_hub)
+                force_dest = bool(armed_incident and armed_incident.get("force_dest_hub"))
+                if force_dest:
+                    target_hub = to_hub
+                else:
+                    async with AsyncSessionLocal() as db_hub:
+                        target_hub = await _find_nearest_active_hub(db_hub, lat, lng, fallback_hub=to_hub)
 
                 await _trigger_incident(
                     mission_id=mission_id,
@@ -1181,9 +1306,10 @@ async def simulate_mission_flight(mission_id: str) -> None:
                     return_hub=target_hub,
                     from_hub=from_hub,
                     severity=trigger_sev,
+                    defect_type=armed_incident.get("defect_type") if armed_incident else None,
                 )
-                target_lat = target_hub.latitude if target_hub.latitude is not None else from_hub.latitude
-                target_lng = target_hub.longitude if target_hub.longitude is not None else from_hub.longitude
+                target_lat = target_hub.latitude if target_hub.latitude is not None else to_hub.latitude
+                target_lng = target_hub.longitude if target_hub.longitude is not None else to_hub.longitude
                 return_waypoints = _interpolate(lat, lng, target_lat, target_lng, max(5, (total_points - idx)))
                 await _fly_incident_return(mission_id, return_waypoints, target_hub, active_battery_id, active_drone_id, battery_capacity_wh, current_battery_pct)
                 return
