@@ -389,10 +389,9 @@ def build_inspection_items_from_defect_type(defect_type: str) -> list:
     """Tự động sinh inspection_items_json dựa vào loại lỗi."""
     templates = {
         "MOTOR_ESC": [
-            {"item": "Check motor left", "checked": False},
-            {"item": "Check motor right", "checked": False},
+            {"item": "Check motors", "checked": False},
             {"item": "Check ESC connections", "checked": False},
-            {"item": "Test motor rotation (no load)", "checked": False},
+            {"item": "Test motor rotation", "checked": False},
         ],
         "SIGNAL_LOSS": [
             {"item": "Check telemetry module", "checked": False},
@@ -418,7 +417,7 @@ def build_inspection_items_from_defect_type(defect_type: str) -> list:
             {"item": "Verify landing gear", "checked": False},
         ],
         "PROPELLER_DAMAGE": [
-            {"item": "Inspect all 4 propellers", "checked": False},
+            {"item": "Inspect all propellers", "checked": False},
             {"item": "Check propeller balance", "checked": False},
             {"item": "Verify propeller mounting", "checked": False},
         ],
