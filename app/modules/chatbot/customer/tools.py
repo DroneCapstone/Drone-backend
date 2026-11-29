@@ -1208,9 +1208,10 @@ def get_customer_gemini_tools() -> list:
                         "'order_creation', 'hub_to_hub', 'package_rules', 'pricing', 'delivery_modes', "
                         "'handover_deadline', 'payment', 'fragile', 'insurance', 'cancellation', "
                         "'notifications', 'collection', 'order_incident' (what to do when an order has a problem/delay), "
-                        "'refund_and_compensation', 'change_hub_or_address' (change pickup/delivery hub after ordering), "
+                        "'refund_and_compensation' (refund levels for delay/loss/damage/Express), 'refund_request_process' (how to request a refund), "
+                        "'policy_glossary', 'change_hub_or_address' (change pickup/delivery hub after ordering), "
                         "or undefined-policy topics such as 'prohibited_items', "
-                        "'insurance_coverage', 'hub_operating_hours', 'recipient_verification', 'express_sla', 'support_contact'."
+                        "'insurance_coverage', 'hub_operating_hours', 'recipient_verification', 'express_sla'. For how to contact the service (email/phone) use topic 'support_contact'."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
