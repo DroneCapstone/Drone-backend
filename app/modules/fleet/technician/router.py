@@ -51,7 +51,9 @@ class ConfirmArrivalRequest(BaseModel):
     issue_description: Optional[str] = None
     drone_status: Optional[str] = None
     battery_faulty: Optional[bool] = False
-    package_lost: Optional[bool] = False  # Tùy chọn: True nếu thu hồi xác nhận kiện hàng bị hỏng/mất sau sự cố rớt Drone
+    package_lost: Optional[bool] = False
+    proof_image_url: Optional[str] = None  # Base64 Data URL
+    stage: Optional[str] = "PACKAGE_UNLOADED_FROM_DRONE"  # Mốc lịch sử hình ảnh
 
 
 async def _resolve_mission(db: AsyncSession, mission_or_order_id: str) -> Mission:
