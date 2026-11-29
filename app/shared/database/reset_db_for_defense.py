@@ -1090,37 +1090,18 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
 
-    # ── 2. Seed 5 đơn AT_HUB (PAID) mới (gồm 2 đơn gộp Ben Thanh -> Thu Duc) ──
+    # ── 2. Seed ĐÚNG 1 đơn AT_HUB (PAID) duy nhất để gộp tại Relay Hub Nha Be (11) ──
+    # Kịch bản demo FE:
+    # - FE tự tạo đơn chính: Ben Thanh Hub (1) -> Binh Khanh Hub (12), 2.5 kg, EXPRESS (hoặc NORMAL chọn FAST)
+    #   -> Best-Fit tự chọn Drone 5 kg (Aurelia X6 Pro, pin 444 Wh), KHÔNG bay thẳng nổi nên BẮT BUỘC qua đúng 1 Relay Hub:
+    #      Ben Thanh (1) -> Nha Be (11) -> Binh Khanh (12) (2 chặng, dư 2.5 kg tải & 48% pin).
+    # - Đơn phụ duy nhất dưới đây nằm sẵn tại Relay Hub Nha Be (11) -> cùng Hub đích Binh Khanh (12), 1.5 kg:
+    #   -> Tổng tải 2.5 + 1.5 = 4.0 kg <= 5.0 kg và pass kiểm tra năng lượng AI (<= 80% pin).
     fresh_specs = [
-        # 2 đơn gộp Ben Thanh (1) -> Thu Duc (10): NORMAL, created_at -25m / -20m, deadline +18h
-        # Đảm bảo đơn EXPRESS tạo mới khi demo luôn nằm trên cùng!
-        # Chuẩn FE: package_label = None khi package_type là category chuẩn (chỉ có label khi chọn 'Other').
         {
-            "orig": 1, "dest": 10, "mode": "NORMAL", "kg": 0.6, "pkg_type": "Documents",
-            "label": None, "receiver": "Tran Minh Hoang", "phone": "0908112233",
-            "created_ago_m": 25, "win_end_h": 18, "cust_idx": 0,
-        },
-        {
-            "orig": 1, "dest": 10, "mode": "NORMAL", "kg": 0.8, "pkg_type": "Electronics",
-            "label": None, "receiver": "Le Thi Thanh Mai", "phone": "0908223344",
-            "created_ago_m": 20, "win_end_h": 18, "cust_idx": 1,
-        },
-        # 2 đơn tuyến dài / Hub trung gian -> Vung Tau (16)
-        {
-            "orig": 1, "dest": 16, "mode": "NORMAL", "kg": 0.7, "pkg_type": "Documents",
-            "label": None, "receiver": "Pham Quoc Bao", "phone": "0912334455",
-            "created_ago_m": 18, "win_end_h": 20, "cust_idx": 2,
-        },
-        {
-            "orig": 10, "dest": 16, "mode": "NORMAL", "kg": 0.5, "pkg_type": "Medical",
+            "orig": 11, "dest": 12, "mode": "NORMAL", "kg": 1.5, "pkg_type": "Medical",
             "label": None, "receiver": "Nguyen Ngoc Han", "phone": "0912445566",
             "created_ago_m": 15, "win_end_h": 20, "cust_idx": 0,
-        },
-        # 1 đơn SCHEDULED nội thành Saigon (2) -> Gia Dinh (9)
-        {
-            "orig": 2, "dest": 9, "mode": "SCHEDULED", "kg": 0.9, "pkg_type": "Fragile",
-            "label": None, "receiver": "Vo Dinh Khoa", "phone": "0913556677",
-            "created_ago_m": 12, "win_end_h": 12, "cust_idx": 1,
         },
     ]
     seeded_fresh_ids: list[str] = []
@@ -1937,12 +1918,12 @@ def run_reset(
             "\n[CHẾ ĐỘ DEMO-STABILIZE — MỤC 7 (STABILIZE LIVE DB + TRACEABLE SEED + FIRST-FLIGHT INCIDENT)]"
             "\n  - GIỮ NGUYÊN: Toàn bộ Master Data, 205 Drones, 211+ Pin, 23 missions hoàn thành, ratings, work_orders, replacement_requests."
             f"\n  - XÓA OVERDUE: {len(ov_preview)} đơn AT_HUB quá hạn ({', '.join(ov_preview) if ov_preview else 'không có'})."
-            "\n  - SEED AT_HUB: 5 đơn PAID còn hạn dài (2 đơn gộp Ben Thanh -> Thu Duc NORMAL nằm dưới đơn EXPRESS demo, 2 đơn tuyến dài Vung Tau, 1 SCHEDULED)."
+            "\n  - SEED AT_HUB: Đúng 1 đơn phụ duy nhất tại Relay Hub Nha Be (11) -> Binh Khanh (12) (1.5 kg, NORMAL, PAID) để gộp khi FE tạo đơn 2.5 kg Ben Thanh (1) -> Binh Khanh (12) với Drone 5 kg."
             "\n  - SEED PIN   : 4 viên pin mới chưa phân bổ (2x DJI DB2000, 1x Aurelia UltraPower 12S, 1x DJI TB48D) -> Added this week = 4."
             "\n  - SEED REFUND: 3 đơn REFUNDED đủ nguồn gốc (1 sự cố 100%, 1 WEATHER_SAFETY + Open-Meteo, 1 OPERATOR_DECISION + SLA violation)."
             "\n  - SEED FAILED: 2 mission Failed đã đóng kín (Incident Closed, Alert Resolved, WorkOrder Completed, không khóa đội bay)."
             "\n  - SEED CANCEL: 6 đơn CANCELLED đa dạng 5 lý do chuẩn BE -> đủ 6 thanh trên Cancellation Statistics."
-            "\n  - FIRST FLIGHT: Tự động bật cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs` để chuyến bay demo đầu tiên xảy ra DISCONNECT_CRASH (chuyến thứ 2 trở đi 100% SUCCESS).",
+            "\n  - FIRST FLIGHT: Tự động bật cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs` để chuyến bay demo đầu tiên xảy ra PROPELLER_DAMAGE gần Hub đích (85%, hạ cánh an toàn tại Hub đích; chuyến thứ 2 trở đi 100% SUCCESS).",
             flush=True,
         )
     else:

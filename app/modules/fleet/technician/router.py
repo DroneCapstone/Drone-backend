@@ -3885,6 +3885,9 @@ async def get_confirmation_history(
         if tech_hub_id is None:
             return []
 
+        from types import SimpleNamespace as _SNS
+        from app.modules.missions.bundle_service import extract_mission_bundle_info
+
         query = (
             select(
                 Mission.id,
@@ -3904,13 +3907,14 @@ async def get_confirmation_history(
                 Order.proof_images_json.label("proof_images_json"),
                 Drone.image_url.label("drone_image_url"),
                 Battery.image_url.label("battery_image_url"),
+                Mission.checkpoints_json.label("checkpoints_json"),
             )
             .outerjoin(Drone, Mission.drone_id == Drone.id)
             .outerjoin(Battery, Mission.battery_id == Battery.id)
             .outerjoin(Order, Mission.order_id == Order.id)
             .outerjoin(Hub, Mission.destination_hub_id == Hub.id)
             .where(
-                Mission.status == MissionStatus.MISSION_COMPLETED,
+                Mission.status.in_([MissionStatus.MISSION_COMPLETED, MissionStatus.ARRIVAL_COMPLETED]),
                 Mission.destination_hub_id == tech_hub_id,
             )
             .order_by(Order.destination_received_at.desc().nullslast(), Mission.id.desc())
@@ -3921,44 +3925,77 @@ async def get_confirmation_history(
         rows = (await db.execute(query)).all()
         hub_name_map = {h.id: h.name for h in await get_all_hubs_cached(db)}
 
-        response = []
+        # Batch-fetch tất cả các đơn (chính & phụ) thuộc các mission này
+        all_hist_order_ids: set[str] = set()
+        row_bundles: list[tuple[Any, dict]] = []
         for row in rows:
+            b_info = extract_mission_bundle_info(
+                _SNS(order_id=row[1], checkpoints_json=row[17])
+            )
+            row_bundles.append((row, b_info))
+            for oid in (b_info.get("bundled_order_ids") or ([row[1]] if row[1] else [])):
+                if oid:
+                    all_hist_order_ids.add(str(oid))
+
+        hist_orders_by_id: dict[str, Order] = {}
+        if all_hist_order_ids:
+            ho_res = await db.execute(select(Order).where(Order.id.in_(list(all_hist_order_ids))))
+            for ho in ho_res.scalars().all():
+                hist_orders_by_id[str(ho.id)] = ho
+
+        response = []
+        for row, b_info in row_bundles:
             (
-                m_id, order_id, origin_hub_id, dest_hub_id,
+                m_id, primary_order_id, origin_hub_id, dest_hub_id,
                 start_time, arrived_at, m_status, destination_received_at, receiver_name,
                 drone_id, drone_code, battery_id, battery_code, dest_hub_name,
-                proof_images, drone_image_url, battery_image_url,
+                proof_images, drone_image_url, battery_image_url, _cps,
             ) = row
 
-            origin_hub_name = hub_name_map.get(origin_hub_id) if origin_hub_id else None
-            customer_pickup_image = None
-            if proof_images:
-                for img in proof_images:
+            ord_ids_list = b_info.get("bundled_order_ids") or ([primary_order_id] if primary_order_id else [])
+            for oid in ord_ids_list:
+                oid_str = str(oid)
+                o_obj = hist_orders_by_id.get(oid_str)
+                eff_received_at = o_obj.destination_received_at if o_obj else destination_received_at
+                # Chỉ đưa vào lịch sử những đơn đã thực sự được khách nhận hàng
+                if eff_received_at is None and str(m_status) != MissionStatus.MISSION_COMPLETED.value:
+                    continue
+                if o_obj is not None and eff_received_at is None:
+                    continue
+
+                eff_orig_hub_id = (o_obj.origin_hub_id if (o_obj and o_obj.origin_hub_id) else origin_hub_id)
+                origin_hub_name = hub_name_map.get(eff_orig_hub_id) if eff_orig_hub_id else None
+                eff_proofs = (o_obj.proof_images_json if o_obj else proof_images) or []
+                customer_pickup_image = None
+                for img in eff_proofs:
                     if isinstance(img, dict) and img.get("stage") == "CUSTOMER_PICKUP_CONFIRMED":
                         customer_pickup_image = img
                         break
 
-            response.append({
-                "mission_id": str(m_id) if m_id else None,
-                "order_id": order_id,
-                "origin_hub_id": origin_hub_id,
-                "origin_hub_name": origin_hub_name,
-                "destination_hub_id": dest_hub_id,
-                "destination_hub_name": dest_hub_name,
-                "drone_departed_at": start_time.isoformat() if start_time else None,
-                "drone_arrived_at": arrived_at.isoformat() if arrived_at else None,
-                "customer_pickup_at": destination_received_at.isoformat() if destination_received_at else None,
-                "status": m_status,
-                "receiver_name": receiver_name,
-                "drone_id": drone_id,
-                "drone_code": drone_code,
-                "battery_id": battery_id,
-                "battery_code": battery_code,
-                "customer_pickup_proof": customer_pickup_image,
-                "drone_image_url": drone_image_url,
-                "battery_image_url": battery_image_url,
-            })
+                response.append({
+                    "mission_id": str(m_id) if m_id else None,
+                    "order_id": oid_str,
+                    "is_bundled": b_info["is_bundled"],
+                    "is_secondary_bundled_order": bool(primary_order_id and oid_str != str(primary_order_id)),
+                    "origin_hub_id": eff_orig_hub_id,
+                    "origin_hub_name": origin_hub_name,
+                    "destination_hub_id": dest_hub_id,
+                    "destination_hub_name": dest_hub_name,
+                    "drone_departed_at": start_time.isoformat() if start_time else None,
+                    "drone_arrived_at": arrived_at.isoformat() if arrived_at else None,
+                    "customer_pickup_at": eff_received_at.isoformat() if eff_received_at else None,
+                    "status": m_status,
+                    "receiver_name": o_obj.receiver_name if o_obj else receiver_name,
+                    "drone_id": drone_id,
+                    "drone_code": drone_code,
+                    "battery_id": battery_id,
+                    "battery_code": battery_code,
+                    "customer_pickup_proof": customer_pickup_image,
+                    "drone_image_url": drone_image_url,
+                    "battery_image_url": battery_image_url,
+                })
 
+        response.sort(key=lambda x: x.get("customer_pickup_at") or "", reverse=True)
         return response
 
     except Exception as e:

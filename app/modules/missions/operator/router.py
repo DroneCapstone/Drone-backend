@@ -274,10 +274,14 @@ async def get_live_tracking(
         select(Mission).where(
             or_(
                 Mission.status == MissionStatus.FLYING,
+                # Giữ hiển thị drone gặp sự cố (INCIDENT_RETURN) cả khi đang bay về Hub lẫn sau khi hạ cánh chờ Tech Confirm Arrival
                 and_(
                     Mission.status == MissionStatus.INCIDENT_RETURN,
-                    Mission.arrived_at.is_(None),
-                    Mission.end_time.is_(None),
+                    Mission.arrival_confirmed_at.is_(None),
+                    or_(
+                        Mission.handling_status.is_not(None),
+                        Mission.arrived_at.is_(None),
+                    ),
                 ),
                 # Giữ hiển thị các chuyến bay vừa rớt / mất kết nối trong 10 phút gần nhất khi chưa thu hồi xong
                 and_(
@@ -516,23 +520,27 @@ async def get_live_tracking(
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
-        elif inc and "[FAILSAFE DIVERT]" in inc_desc:
+        elif inc and ("[FAILSAFE DIVERT]" in inc_desc_upper or "PROPELLER DAMAGE" in inc_desc_upper):
             failsafe_status = "DIVERTED"
-            failsafe_alert = inc.description
+            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
+            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
-        elif inc and "[FAILSAFE RTH]" in inc_desc:
+        elif inc and "[FAILSAFE RTH]" in inc_desc_upper:
             failsafe_status = "RTH"
-            failsafe_alert = inc.description
+            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
+            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
         elif mission.status == MissionStatus.INCIDENT_RETURN:
             failsafe_status = "RTH"
-            failsafe_alert = inc.description if inc else "In-flight incident — Drone is returning safely to Hub."
+            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
+            base_inc_msg = inc.description if inc else "In-flight incident — Drone is returning safely to Hub."
+            failsafe_alert = f"{base_inc_msg}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
