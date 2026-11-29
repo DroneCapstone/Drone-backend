@@ -1143,6 +1143,19 @@ async def _fly_incident_return(
                 if leg:
                     # Leg vẫn IN_PROGRESS, chỉ set handling_status để Technician thấy
                     leg.updated_at = now
+                    try:
+                        from app.modules.missions.bundle_service import upsert_leg_battery_snapshot
+                        upsert_leg_battery_snapshot(
+                            mission=mission,
+                            sequence_no=leg.sequence_no or 1,
+                            battery_id=active_battery_id or leg.battery_id,
+                            end_charge_pct=new_charge_pct,
+                            capacity_wh=battery_capacity_wh,
+                            start_charge_pct=int(round(current_battery_pct)),
+                            energy_consumed_wh=energy_wh,
+                        )
+                    except Exception:
+                        pass
 
                 drone = await db.get(Drone, mission.drone_id) if mission.drone_id else None
                 if drone:
@@ -1510,6 +1523,19 @@ async def simulate_mission_flight(mission_id: str) -> None:
                 now = get_vn_naive_datetime()
                 mission.handling_status = HandlingStatus.AT_HUB
                 mission.arrived_at = now
+                try:
+                    from app.modules.missions.bundle_service import upsert_leg_battery_snapshot
+                    upsert_leg_battery_snapshot(
+                        mission=mission,
+                        sequence_no=leg.sequence_no or 1,
+                        battery_id=active_battery_id or leg.battery_id,
+                        end_charge_pct=new_charge_pct,
+                        capacity_wh=battery_capacity_wh,
+                        start_charge_pct=int(round(initial_battery_pct)),
+                        energy_consumed_wh=energy_wh,
+                    )
+                except Exception:
+                    pass
                 if to_hub:
                     drone = await db.get(Drone, mission.drone_id) if mission.drone_id else None
                     if drone:

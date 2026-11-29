@@ -4001,6 +4001,113 @@ async def build_missions_response_list(
         all_batteries = bats_res.scalars().all()
     battery_by_id = {b.id: b for b in all_batteries}
 
+    # 5. Chuẩn bị snapshot pin lịch sử cho các chặng đã COMPLETED (tránh đồng bộ lại % pin sống khi pin được sạc đầy)
+    from app.modules.missions.bundle_service import extract_leg_battery_snapshots
+    from app.modules.missions.models import TelemetryLog
+
+    leg_snapshots_by_mission: dict[str, dict[int, dict[str, Any]]] = {
+        m.id: extract_leg_battery_snapshots(m) for m in missions
+    }
+    _TERMINAL_MISSION_STATUSES = {
+        "mission completed", "arrival completed", "completed", "failed", "incident return",
+    }
+    need_tel_mission_ids: list[str] = []
+    for m in missions:
+        m_status_low = str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower()
+        m_legs_chk = legs_by_mission.get(m.id, [])
+        snaps_m = leg_snapshots_by_mission.get(m.id, {})
+        if m_legs_chk:
+            for idx_c, lg_c in enumerate(m_legs_chk):
+                lg_st = str(lg_c.status.value if hasattr(lg_c.status, "value") else (lg_c.status or "")).strip().upper()
+                seq_c = int(lg_c.sequence_no or (idx_c + 1))
+                if (lg_st == "COMPLETED" or m_status_low in _TERMINAL_MISSION_STATUSES) and seq_c not in snaps_m:
+                    need_tel_mission_ids.append(m.id)
+                    break
+        elif m_status_low in _TERMINAL_MISSION_STATUSES and 1 not in snaps_m:
+            need_tel_mission_ids.append(m.id)
+
+    telemetry_by_mission: dict[str, list[tuple[Any, Optional[float]]]] = {}
+    if need_tel_mission_ids:
+        tel_rows = (
+            await db.execute(
+                select(TelemetryLog.mission_id, TelemetryLog.timestamp, TelemetryLog.battery_pct)
+                .where(
+                    TelemetryLog.mission_id.in_(need_tel_mission_ids),
+                    TelemetryLog.battery_pct.is_not(None),
+                )
+                .order_by(TelemetryLog.mission_id, TelemetryLog.timestamp.asc(), TelemetryLog.id.asc())
+            )
+        ).all()
+        for t_mid, t_ts, t_bpct in tel_rows:
+            telemetry_by_mission.setdefault(str(t_mid), []).append((t_ts, float(t_bpct)))
+
+    def _resolve_frozen_completed_leg_battery(
+        mission_obj: Mission,
+        seq_no: int,
+        is_last_leg: bool,
+        leg_started_at: Any,
+        leg_completed_at: Any,
+        leg_cap_wh: float,
+        fallback_consumed_pct: int,
+    ) -> tuple[int, float, int, int]:
+        """
+        Trả về (frozen_charge_pct, frozen_energy_wh, frozen_consumed_pct, frozen_remaining_pct)
+        cho chặng COMPLETED:
+          1. Ưu tiên snapshot lưu cứng trong checkpoints_json (`leg_battery_snapshot`)
+          2. Khôi phục từ `telemetry_logs` trong khung thời gian [started_at, completed_at] của chặng
+          3. Fallback `mission.battery_charge_at_arrival` (chặng cuối) hoặc `100 - AI_consumed_pct`
+        """
+        snap = leg_snapshots_by_mission.get(mission_obj.id, {}).get(seq_no)
+        if snap and snap.get("end_charge_pct") is not None:
+            end_pct = max(0, min(100, int(round(float(snap["end_charge_pct"])))))
+            cap_use = float(snap.get("capacity_wh") or leg_cap_wh or 0.0)
+            end_wh = (
+                round(float(snap["end_energy_wh"]), 2)
+                if snap.get("end_energy_wh") is not None
+                else round(cap_use * (end_pct / 100.0), 2)
+            )
+            cons_pct = (
+                max(0, int(snap["consumed_pct"]))
+                if snap.get("consumed_pct") is not None
+                else fallback_consumed_pct
+            )
+            return end_pct, end_wh, cons_pct, end_pct
+
+        tel_pts = telemetry_by_mission.get(str(mission_obj.id), [])
+        matched_pts: list[float] = []
+        if tel_pts and (leg_started_at or leg_completed_at):
+            def _to_naive(dt_val: Any) -> Any:
+                return dt_val.replace(tzinfo=None) if (dt_val is not None and getattr(dt_val, "tzinfo", None) is not None) else dt_val
+            s_dt = _to_naive(leg_started_at) - timedelta(seconds=15) if leg_started_at else None
+            e_dt = _to_naive(leg_completed_at) + timedelta(seconds=15) if leg_completed_at else None
+            for t_ts, t_bpct in tel_pts:
+                tn = _to_naive(t_ts)
+                if tn is None:
+                    continue
+                if s_dt is not None and tn < s_dt:
+                    continue
+                if e_dt is not None and tn > e_dt:
+                    continue
+                matched_pts.append(t_bpct)
+        if not matched_pts and tel_pts and is_last_leg:
+            matched_pts = [bp for _, bp in tel_pts]
+
+        if matched_pts:
+            end_pct = max(0, min(100, int(round(matched_pts[-1]))))
+            start_pct = max(0, min(100, int(round(matched_pts[0]))))
+            cons_pct = max(0, start_pct - end_pct) if start_pct >= end_pct else fallback_consumed_pct
+            end_wh = round(leg_cap_wh * (end_pct / 100.0), 2)
+            return end_pct, end_wh, cons_pct, end_pct
+
+        if is_last_leg and mission_obj.battery_charge_at_arrival is not None:
+            end_pct = max(0, min(100, int(round(float(mission_obj.battery_charge_at_arrival)))))
+            end_wh = round(leg_cap_wh * (end_pct / 100.0), 2)
+            return end_pct, end_wh, fallback_consumed_pct, end_pct
+
+        est_end_pct = max(0, min(100, 100 - int(fallback_consumed_pct or 0)))
+        est_end_wh = round(leg_cap_wh * (est_end_pct / 100.0), 2)
+        return est_end_pct, est_end_wh, fallback_consumed_pct, est_end_pct
+
     responses: list[MissionResponse] = []
     for m in missions:
         m_dict = {c.name: getattr(m, c.name) for c in m.__table__.columns}
@@ -4065,6 +4172,25 @@ async def build_missions_response_list(
                     e, leg_bat_obj, drone_capacity_wh, running_bat_state
                 )
 
+                raw_leg_st = str(leg.status.value if hasattr(leg.status, "value") else (leg.status or "")).strip().upper()
+                norm_leg_st = (
+                    "FLYING"
+                    if raw_leg_st in ("IN_PROGRESS", "IN PROGRESS", "IN-PROGRESS")
+                    else (leg.status.value if hasattr(leg.status, "value") else (str(leg.status) if leg.status else None))
+                )
+                m_status_low_leg = str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower()
+                is_leg_done = (raw_leg_st == "COMPLETED") or (m_status_low_leg in _TERMINAL_MISSION_STATUSES)
+                if is_leg_done:
+                    leg_charge, leg_energy_avail, leg_pct, leg_rem_pct = _resolve_frozen_completed_leg_battery(
+                        mission_obj=m,
+                        seq_no=int(leg.sequence_no or (idx + 1)),
+                        is_last_leg=(idx == len(m_legs) - 1),
+                        leg_started_at=leg.started_at,
+                        leg_completed_at=leg.completed_at,
+                        leg_cap_wh=leg_cap,
+                        fallback_consumed_pct=leg_pct,
+                    )
+
                 legs_detail.append(
                     RouteLegSchema(
                         from_hub_code=from_code,
@@ -4079,7 +4205,7 @@ async def build_missions_response_list(
                         from_longitude=h1.longitude if h1 else None,
                         to_latitude=h2.latitude if h2 else None,
                         to_longitude=h2.longitude if h2 else None,
-                        status="FLYING" if str(leg.status.value if hasattr(leg.status, "value") else (leg.status or "")).strip().upper() in ("IN_PROGRESS", "IN PROGRESS", "IN-PROGRESS") else (leg.status.value if hasattr(leg.status, "value") else (str(leg.status) if leg.status else None)),
+                        status=norm_leg_st,
                         energy_wh=round(e, 2),
                         battery_id=leg_bat_id,
                         battery_serial=leg_bat_obj.serial_number if leg_bat_obj else None,
@@ -4123,6 +4249,29 @@ async def build_missions_response_list(
                 s_cap, s_charge, s_energy, leg_pct, leg_rem_pct, _ = _apply_leg_battery_step(
                     e, origin_bat_obj, drone_capacity_wh, running_bat_state
                 )
+                m_status_low_single = str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower()
+                single_leg_st = (
+                    "COMPLETED" if m_status_low_single in ("completed", "mission completed", "arrival completed")
+                    else (
+                        "FLYING" if m_status_low_single in ("flying", "in progress", "active mission")
+                        else (
+                            "CANCELLED" if m_status_low_single in ("cancelled", "rejected", "failed", "incident return")
+                            else "PENDING"
+                        )
+                    )
+                )
+                single_charge = origin_bat_charge if origin_bat_obj else None
+                single_energy = round(origin_bat_energy, 2)
+                if m_status_low_single in _TERMINAL_MISSION_STATUSES:
+                    single_charge, single_energy, leg_pct, leg_rem_pct = _resolve_frozen_completed_leg_battery(
+                        mission_obj=m,
+                        seq_no=1,
+                        is_last_leg=True,
+                        leg_started_at=m.departed_at or m.start_time,
+                        leg_completed_at=m.arrived_at or m.end_time,
+                        leg_cap_wh=origin_bat_cap,
+                        fallback_consumed_pct=leg_pct,
+                    )
                 legs_detail.append(
                     RouteLegSchema(
                         from_hub_code=from_code,
@@ -4137,23 +4286,14 @@ async def build_missions_response_list(
                         from_longitude=h1.longitude if h1 else None,
                         to_latitude=h2.latitude if h2 else None,
                         to_longitude=h2.longitude if h2 else None,
-                        status=(
-                            "COMPLETED" if str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower() in ("completed", "mission completed")
-                            else (
-                                "FLYING" if str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower() in ("flying", "in progress", "active mission")
-                                else (
-                                    "CANCELLED" if str(m.status.value if hasattr(m.status, "value") else (m.status or "")).strip().lower() in ("cancelled", "rejected", "failed", "incident return")
-                                    else "PENDING"
-                                )
-                            )
-                        ),
+                        status=single_leg_st,
                         energy_wh=round(e, 2),
                         battery_id=origin_bat_id,
                         battery_serial=origin_bat_obj.serial_number if origin_bat_obj else None,
                         battery_model=origin_bat_obj.battery_model if origin_bat_obj else None,
                         battery_capacity_wh=round(origin_bat_cap, 2),
-                        battery_charge_pct=origin_bat_charge if origin_bat_obj else None,
-                        battery_energy_wh=round(origin_bat_energy, 2),
+                        battery_charge_pct=single_charge,
+                        battery_energy_wh=single_energy,
                         battery_consumption_pct=leg_pct,
                         remaining_battery_pct=leg_rem_pct,
                         leg_type="DELIVERY",
@@ -4175,6 +4315,13 @@ async def build_missions_response_list(
             pred_duration = int(ai_pred.estimated_duration_m)
         else:
             pred_duration = int(dist_km * 2)
+
+        # Nếu chặng 1 (hoặc toàn bộ mission) đã COMPLETED, đồng bộ mức pin top-level theo snapshot đã khóa cứng
+        if legs_detail and str(legs_detail[0].status or "").strip().upper() == "COMPLETED":
+            if legs_detail[0].battery_charge_pct is not None:
+                origin_bat_charge = legs_detail[0].battery_charge_pct
+            if legs_detail[0].battery_energy_wh is not None:
+                origin_bat_energy = float(legs_detail[0].battery_energy_wh)
 
         batt_pct, rem_batt_pct = _summarize_mission_battery_pcts(
             legs_detail=legs_detail,

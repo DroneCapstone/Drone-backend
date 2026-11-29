@@ -592,21 +592,34 @@ async def confirm_arrival(
         _flight_hours = round(_flight_secs / 3600.0, 4)
         drone.total_flight_hours = round(float(drone.total_flight_hours or 0.0) + _flight_hours, 4)
     
-    # Lưu battery percent lúc đáp hub
+    # Lưu battery percent lúc đáp hub & chốt snapshot pin cho chặng vừa hoàn tất
+    arrival_battery_obj = None
     if mission.battery_id:
-        battery = await db.get(Battery, mission.battery_id)
-        if battery and battery.charge_level_pct is not None:
-            mission.battery_charge_at_arrival = battery.charge_level_pct
+        arrival_battery_obj = await db.get(Battery, mission.battery_id)
+        if arrival_battery_obj and arrival_battery_obj.charge_level_pct is not None:
+            mission.battery_charge_at_arrival = arrival_battery_obj.charge_level_pct
 
     # ── 2. Mark tất cả MissionLeg còn lại → COMPLETED ────────────────────────
     legs_result = await db.execute(
-        select(MissionLeg).where(MissionLeg.mission_id == mission.id)
+        select(MissionLeg).where(MissionLeg.mission_id == mission.id).order_by(MissionLeg.sequence_no)
     )
     legs = legs_result.scalars().all()
+    from app.modules.missions.bundle_service import upsert_leg_battery_snapshot
     for leg in legs:
         if leg.status != MissionLegStatus.COMPLETED:
             leg.status = MissionLegStatus.COMPLETED
             leg.completed_at = now
+            leg_bat_snap = arrival_battery_obj
+            if leg.battery_id and (not leg_bat_snap or str(leg_bat_snap.id) != str(leg.battery_id)):
+                leg_bat_snap = await db.get(Battery, str(leg.battery_id))
+            if leg_bat_snap and leg_bat_snap.charge_level_pct is not None:
+                upsert_leg_battery_snapshot(
+                    mission=mission,
+                    sequence_no=leg.sequence_no or 1,
+                    battery_id=leg_bat_snap.id,
+                    end_charge_pct=leg_bat_snap.charge_level_pct,
+                    capacity_wh=leg_bat_snap.capacity_wh,
+                )
 
     # ── 3. Drone: tiếp nhận & kiểm tra sơ bộ → Available hoặc Maintenance ────
     if drone:
@@ -2535,10 +2548,19 @@ async def confirm_relay_arrival(
             drone.status = DroneStatus.AVAILABLE
 
     # Tháo pin cũ khỏi drone → về Battery Management tại relay hub để sạc
-    # (swap-battery sẽ lắp pin mới sau)
+    # (swap-battery sẽ lắp pin mới sau). Đồng thời chốt snapshot pin lịch sử cho chặng vừa hoàn tất.
     if mission.battery_id and relay_hub_id:
         old_battery = await db.get(Battery, mission.battery_id)
         if old_battery:
+            if old_battery.charge_level_pct is not None:
+                from app.modules.missions.bundle_service import upsert_leg_battery_snapshot
+                upsert_leg_battery_snapshot(
+                    mission=mission,
+                    sequence_no=current_leg.sequence_no or (current_leg_index + 1),
+                    battery_id=old_battery.id,
+                    end_charge_pct=old_battery.charge_level_pct,
+                    capacity_wh=old_battery.capacity_wh,
+                )
             old_battery.drone_id = None
             old_battery.current_hub_id = relay_hub_id
             old_battery.status = batteries_status.ACTIVE
