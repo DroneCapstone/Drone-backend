@@ -33,7 +33,9 @@ class Settings(BaseSettings):
 
     # Google Gemini AI Chatbot
     GEMINI_API_KEY: str = ""
+    GEMINI_API_KEYS: str = ""  # Tuỳ chọn: nhiều API key phân cách bằng dấu phẩy để xoay vòng quota
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FALLBACK_MODELS: str = ""  # Tuỳ chọn: danh sách model ưu tiên phân cách bằng dấu phẩy
 
     # ESMS - SMS notification
     ESMS_API_KEY: str = ""
