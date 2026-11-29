@@ -253,10 +253,12 @@ def _evaluate_battery_candidates_list(
 
         if meets_reserve:
             headroom_ratio = (avail_wh - req_leg1_wh) / max(avail_wh, 1.0)
-            u_margin = min(1.0, 0.55 + 0.45 * headroom_ratio)
+            energy_fit_ratio = min(1.0, req_leg1_wh / max(safe_usable_wh, 1.0)) if req_leg1_wh > 0 else 1.0
+            # Best-fit năng lượng: đạt biên an toàn >=20% và ưu tiên pin vừa khít nhu cầu thay vì pin quá khổ
+            u_margin = round(min(1.0, 0.70 + 0.30 * energy_fit_ratio), 4)
             margin_pct = round(headroom_ratio * 100.0, 1)
             margin_impact = (
-                f"Provides {avail_wh:.1f} Wh usable energy ({safe_usable_wh:.1f} Wh within 80% safe cap) vs "
+                f"Best-fit safe energy: {avail_wh:.1f} Wh usable ({safe_usable_wh:.1f} Wh within 80% safe cap) vs "
                 f"{req_leg1_wh:.1f} Wh Leg 1 demand ({margin_pct:.1f}% total reserve)"
             )
         else:
@@ -1233,17 +1235,27 @@ async def _evaluate_fleet_for_order(
         rec_raw = chosen_pair[1] if chosen_pair else (raw_list[0] if raw_list else {})
 
         cap_kg = float(d.payload_capacity_kg or 0.0)
-        fit_ratio = (total_payload_kg / cap_kg) if (cap_kg > 0 and total_payload_kg > 0) else 1.0
+        fit_ratio = min(1.0, (total_payload_kg / cap_kg)) if (cap_kg > 0 and total_payload_kg > 0) else 1.0
+        excess_kg = max(0.0, cap_kg - total_payload_kg) if total_payload_kg > 0 else max(0.0, cap_kg)
         util_pct = float(d.utilization_pct or 0.0)
 
         u_locality = 1.0 if is_local else max(0.1, 0.55 - min(deadhead_km, 50.0) / 100.0)
-        u_payload = min(1.0, 0.35 + 0.65 * fit_ratio) if total_payload_kg > 0 else 1.0
+        # Best-fit tải trọng: ưu tiên rõ rệt dòng drone có tải trọng tối đa sát nhất với khối lượng đơn hàng
+        u_payload = (
+            round(0.5 * (fit_ratio ** 0.6) + 0.5 * (1.0 / (1.0 + 0.35 * excess_kg)), 4)
+            if total_payload_kg > 0
+            else round(1.0 / (1.0 + 0.35 * excess_kg), 4)
+        )
         u_util = max(0.0, 1.0 - min(1.0, util_pct / 100.0))
 
         if is_feasible and rec_route:
             has_installed_ready = any(b.drone_id == d.id and (b.charge_level_pct or 0) >= 100 for b in elig_bats)
             reserve_frac = max(0.0, min(1.0, float(rec_route.remainingBatteryPct or 0) / 100.0))
-            u_readiness = min(1.0, 0.55 + 0.35 * reserve_frac + (0.10 if has_installed_ready else 0.0))
+            # Đã qua ngưỡng an toàn >=20% là đạt điểm cao; giới hạn bonus ở 50% để pin quá khổ (980 Wh) không đè drone nhỏ
+            u_readiness = round(
+                min(1.0, 0.80 + 0.10 * min(1.0, reserve_frac / 0.50) + (0.10 if has_installed_ready else 0.0)),
+                4,
+            )
             readiness_raw = f"Feasible ({rec_route.remainingBatteryPct}% reserve, {len(elig_bats)} ready batteries)"
             readiness_impact = (
                 f"Clears all route energy & weather safety checks with {rec_route.remainingBatteryPct}% post-flight reserve"
@@ -1255,7 +1267,7 @@ async def _evaluate_fleet_for_order(
             readiness_impact = f"Disqualified: {infeas_msg}"
 
         weighted_score = round(
-            35.0 * u_locality + 25.0 * u_payload + 25.0 * u_readiness + 15.0 * u_util,
+            30.0 * u_locality + 45.0 * u_payload + 15.0 * u_readiness + 10.0 * u_util,
             2,
         )
         return {
@@ -1312,7 +1324,7 @@ async def _evaluate_fleet_for_order(
         has_inst = any(b.drone_id == d.id for b in ebats)
         max_wh = max((_compute_battery_wh_local(b)[2] for b in ebats), default=0.0)
         local_scored.append((
-            (1 if ebats else 0, 1 if has_100 else 0, 1 if has_inst else 0, round(fit_ratio, 3), max_wh, -float(d.utilization_pct or 0.0)),
+            (1 if ebats else 0, 1 if has_100 else 0, round(fit_ratio, 3), -cap_kg, 1 if has_inst else 0, -float(d.utilization_pct or 0.0), max_wh),
             d,
             ebats,
         ))
@@ -1417,10 +1429,10 @@ async def _evaluate_fleet_for_order(
             best_route = next((s for s in recheck_feasible if s.recommended), recheck_feasible[0])
 
     drone_feature_specs = [
-        ("hub_locality", "Station Proximity (Deadhead Avoidance)", 35.0),
-        ("payload_fit", "Payload Capacity Fit", 25.0),
-        ("energy_readiness", "Energy & Route Feasibility", 25.0),
-        ("fleet_utilization_balance", "Fleet Wear Balancing", 15.0),
+        ("hub_locality", "Station Proximity (Deadhead Avoidance)", 30.0),
+        ("payload_fit", "Payload Capacity Best-Fit", 45.0),
+        ("energy_readiness", "Energy & Route Feasibility", 15.0),
+        ("fleet_utilization_balance", "Fleet Wear Balancing", 10.0),
     ]
     why_drone = (
         f"Selected Drone {best_drone.id} ({best_drone.name}, capacity {best_drone.payload_capacity_kg:.1f} kg) "
