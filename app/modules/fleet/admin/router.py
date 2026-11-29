@@ -850,6 +850,74 @@ async def get_admin_work_order_detail(
     )
 
 
+@router.get("/work-orders/{work_order_id}/proof-images", response_model=dict, summary="Hình ảnh minh chứng và lịch sử kiểm tra của Work Order (Admin)")
+async def get_admin_work_order_proof_images(
+    work_order_id: str,
+    user: CurrentUser = Depends(allow_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Trả về toàn bộ hình ảnh minh chứng và lịch sử kiểm tra của một Work Order.
+    Admin xem được tất cả Work Order trên mọi Hub, không giới hạn hub scope.
+
+    Nếu Work Order tồn tại nhưng chưa có hình ảnh → trả 200 với danh sách rỗng.
+
+    Response:
+    - work_order_id, drone_id, technician_id, technician_name
+    - proof_image_url, parts_replaced_proof_url (URL ảnh đơn)
+    - proof_images: list (từ proof_images_json property)
+    - parts_replaced_images: list (từ parts_replaced_proof_json property)
+    - inspection_items: list checklist
+    - status_logs: list lịch sử trạng thái
+    - created_at, completed_at
+    """
+    # Parse work_order_id — hỗ trợ cả "52" và "WO-2026-052"
+    wo_int_id = None
+    if isinstance(work_order_id, str) and work_order_id.upper().startswith("WO-"):
+        try:
+            wo_int_id = int(work_order_id.split("-")[-1])
+        except ValueError:
+            pass
+    else:
+        try:
+            wo_int_id = int(work_order_id)
+        except ValueError:
+            pass
+
+    if not wo_int_id:
+        raise HTTPException(status_code=400, detail="Invalid work_order_id format")
+
+    wo = await db.get(WorkOrder, wo_int_id)
+    if not wo:
+        raise HTTPException(status_code=404, detail=f"Work order #{wo_int_id} not found")
+
+    # Enrich technician_name
+    tech = await db.get(User, wo.technician_id) if wo.technician_id else None
+
+    return {
+        "work_order_id": wo.id,
+        "work_order_code": f"WO-2026-{wo.id:03d}",
+        "drone_id": wo.drone_id,
+        "battery_id": wo.battery_id,
+        "technician_id": wo.technician_id,
+        "technician_name": tech.full_name if tech else None,
+        "status": wo.status.value if hasattr(wo.status, "value") else str(wo.status),
+        "diagnosis": wo.diagnosis,
+        "action_taken": wo.action_taken,
+        "resulting_drone_status": wo.resulting_drone_status,
+        "proof_image_url": wo.proof_image_url,
+        "parts_replaced_proof_url": wo.parts_replaced_proof_url,
+        "proof_images": list(reversed(wo.proof_images_json or [])),
+        "parts_replaced_images": list(reversed(wo.parts_replaced_proof_json or [])),
+        "inspection_items": wo.inspection_items_json or [],
+        "status_logs": list(reversed(wo.status_logs_json or [])),
+        "created_at": wo.created_at.isoformat() if wo.created_at else None,
+        "started_at": wo.started_at.isoformat() if wo.started_at else None,
+        "completed_at": wo.completed_at.isoformat() if wo.completed_at else None,
+        "resolved_at": wo.resolved_at.isoformat() if wo.resolved_at else None,
+    }
+
+
 @router.get("/drones/{drone_id}/flight-history", response_model=AdminFlightHistoryResponse, summary="Chi tiết Drone — Tab Flight History")
 async def get_drone_flight_history(
     drone_id: str,
