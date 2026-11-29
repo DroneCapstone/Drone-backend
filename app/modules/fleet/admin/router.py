@@ -1486,71 +1486,173 @@ async def get_admin_drone_battery_history(
     db: AsyncSession = Depends(get_async_db),
 ):
     """
-    Lấy lịch sử gắn/tháo/đổi pin của drone (Admin view toàn hệ thống).
-    
-    Return danh sách BatteryHistoryEntry từ activity_logs.
-    Bao gồm: install, swap actions kèm proof images từ Mục 9.
-    
-    Response schema theo database spec:
-    {
-        "id": int,
-        "stage": str,  # BATTERY_INSTALLED_ON_DRONE | BATTERY_REMOVED_FROM_DRONE | BATTERY_SWAPPED
-        "action": str,  # install | remove | swap
-        "removed_battery_id": optional[str],
-        "installed_battery_id": optional[str],
-        "battery_pct_before": optional[float],
-        "battery_pct_after": optional[float],
-        "hub_id": optional[int],
-        "mission_id": optional[str],
-        "drone_id": str,
-        "technician_id": optional[str],
-        "note": optional[str],
-        "proof_image_url": optional[str],
-        "recorded_at": datetime,
-    }
+    Lịch sử sử dụng pin của drone theo từng Mission và từng Leg.
+
+    Bao gồm:
+    - Pin sử dụng tại Hub xuất phát (dispatch đầu tiên)
+    - Pin sử dụng trong từng leg (mỗi leg có battery_id riêng)
+    - Pin cũ / pin mới khi swap tại Relay Hub
+    - Mission ID, Leg ID, Hub ID
+    - Mức pin lúc bắt đầu và kết thúc chặng
+    - Thời gian ghi nhận
     """
+    from app.modules.missions.models import Mission, MissionLeg, MissionLegStatus
+    from app.modules.system.models import ActivityLog
+    from app.modules.auth.models import User as UserModel
+
     drone = await db.get(Drone, drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
-    
-    from app.modules.system.models import ActivityLog
-    query = (
+
+    # ── 1. Lấy tất cả Mission của drone (đã completed hoặc đang flying) ──────
+    missions_result = await db.execute(
+        select(Mission)
+        .where(Mission.drone_id == drone_id)
+        .order_by(Mission.departed_at.desc().nullslast(), Mission.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    missions = missions_result.scalars().all()
+
+    if not missions:
+        return []
+
+    mission_ids = [m.id for m in missions]
+
+    # ── 2. Lấy tất cả legs của các missions này ──────────────────────────────
+    legs_result = await db.execute(
+        select(MissionLeg)
+        .where(MissionLeg.mission_id.in_(mission_ids))
+        .order_by(MissionLeg.mission_id, MissionLeg.sequence_no)
+    )
+    legs_by_mission: dict[str, list] = {}
+    for leg in legs_result.scalars().all():
+        legs_by_mission.setdefault(leg.mission_id, []).append(leg)
+
+    # ── 3. Lấy swap logs từ activity_logs ────────────────────────────────────
+    swap_logs_result = await db.execute(
         select(ActivityLog)
         .where(
             ActivityLog.resource_type == "drone",
             ActivityLog.resource_id == drone_id,
-            ActivityLog.action.in_(["BATTERY_INSTALLED_ON_DRONE", "BATTERY_SWAPPED"])
+            ActivityLog.action.in_(["BATTERY_SWAPPED", "BATTERY_INSTALLED_ON_DRONE", "BATTERY_INSTALLED"]),
         )
-        .order_by(ActivityLog.created_at.desc())
-        .limit(limit)
-        .offset(offset)
+        .order_by(ActivityLog.created_at.asc())
     )
-    
-    result = await db.execute(query)
-    logs = result.scalars().all()
-    
-    battery_history = []
-    for log in logs:
-        details = log.details_json or {}
-        entry = {
-            "id": log.id,
-            "stage": log.action,
-            "action": "install" if log.action == "BATTERY_INSTALLED_ON_DRONE" else "swap",
-            "removed_battery_id": details.get("removed_battery_id"),
-            "installed_battery_id": details.get("installed_battery_id"),
-            "battery_pct_before": details.get("battery_pct_before"),
-            "battery_pct_after": details.get("battery_pct_after"),
-            "hub_id": details.get("hub_id"),
-            "mission_id": details.get("mission_id"),
-            "drone_id": drone_id,
-            "technician_id": details.get("technician_id"),
-            "note": details.get("note"),
-            "proof_image_url": details.get("proof_image_url"),
-            "recorded_at": log.created_at.isoformat() if log.created_at else None,
-        }
-        battery_history.append(entry)
-    
-    return battery_history
+    # Map: mission_id → list of swap logs
+    swap_logs_by_mission: dict[str, list] = {}
+    for log in swap_logs_result.scalars().all():
+        d = log.details_json or {}
+        mid = d.get("mission_id")
+        if mid:
+            swap_logs_by_mission.setdefault(str(mid), []).append(log)
+
+    # ── 4. Lấy battery info để enrich ────────────────────────────────────────
+    battery_ids = set()
+    for m in missions:
+        if m.battery_id:
+            battery_ids.add(m.battery_id)
+    for legs in legs_by_mission.values():
+        for leg in legs:
+            if leg.battery_id:
+                battery_ids.add(leg.battery_id)
+    battery_map: dict[str, Battery] = {}
+    if battery_ids:
+        bats = await db.execute(select(Battery).where(Battery.id.in_(list(battery_ids))))
+        for b in bats.scalars():
+            battery_map[b.id] = b
+
+    # ── 5. Lấy hub info ──────────────────────────────────────────────────────
+    hub_ids = set()
+    for m in missions:
+        if m.origin_hub_id: hub_ids.add(m.origin_hub_id)
+        if m.destination_hub_id: hub_ids.add(m.destination_hub_id)
+    for legs in legs_by_mission.values():
+        for leg in legs:
+            if leg.from_hub_id: hub_ids.add(leg.from_hub_id)
+            if leg.to_hub_id: hub_ids.add(leg.to_hub_id)
+    hub_map: dict[int, str] = {}
+    if hub_ids:
+        hubs = await db.execute(select(Hub).where(Hub.id.in_(list(hub_ids))))
+        for h in hubs.scalars():
+            hub_map[h.id] = h.name
+
+    # ── 6. Build response ─────────────────────────────────────────────────────
+    history = []
+
+    for mission in missions:
+        legs = legs_by_mission.get(str(mission.id), [])
+        swaps = swap_logs_by_mission.get(str(mission.id), [])
+
+        if legs:
+            # Multi-leg mission: ghi nhận từng leg
+            for leg in legs:
+                bat_id = leg.battery_id or mission.battery_id
+                bat = battery_map.get(bat_id) if bat_id else None
+
+                # Tìm swap log tương ứng với leg này (nếu có)
+                leg_swap = next(
+                    (s for s in swaps if (s.details_json or {}).get("leg_id") == leg.id), None
+                )
+                d = leg_swap.details_json if leg_swap else {}
+
+                is_swap = leg.sequence_no > 1  # Leg 1 = install, leg > 1 = sau khi swap
+                history.append({
+                    "action": "swap" if is_swap else "install",
+                    "stage": "BATTERY_SWAPPED" if is_swap else "BATTERY_INSTALLED_ON_DRONE",
+                    "mission_id": mission.id,
+                    "leg_id": leg.id,
+                    "leg_sequence_no": leg.sequence_no,
+                    "from_hub_id": leg.from_hub_id,
+                    "from_hub_name": hub_map.get(leg.from_hub_id) if leg.from_hub_id else None,
+                    "to_hub_id": leg.to_hub_id,
+                    "to_hub_name": hub_map.get(leg.to_hub_id) if leg.to_hub_id else None,
+                    "installed_battery_id": bat_id,
+                    "installed_battery_code": bat.serial_number if bat else None,
+                    "removed_battery_id": d.get("removed_battery_id"),
+                    "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
+                    "battery_pct_end": mission.battery_charge_at_arrival if leg.sequence_no == len(legs) else None,
+                    "leg_started_at": leg.started_at.isoformat() if leg.started_at else None,
+                    "leg_completed_at": leg.completed_at.isoformat() if leg.completed_at else None,
+                    "technician_id": d.get("technician_id") or mission.arrival_confirmed_by,
+                    "recorded_at": (leg.started_at or mission.departed_at or mission.start_time),
+                })
+        else:
+            # Single-leg / no-leg mission: dùng mission.battery_id
+            bat_id = mission.battery_id
+            bat = battery_map.get(bat_id) if bat_id else None
+            swap = swaps[0] if swaps else None
+            d = swap.details_json if swap else {}
+
+            history.append({
+                "action": "install",
+                "stage": "BATTERY_INSTALLED_ON_DRONE",
+                "mission_id": mission.id,
+                "leg_id": None,
+                "leg_sequence_no": 1,
+                "from_hub_id": mission.origin_hub_id,
+                "from_hub_name": hub_map.get(mission.origin_hub_id) if mission.origin_hub_id else None,
+                "to_hub_id": mission.destination_hub_id,
+                "to_hub_name": hub_map.get(mission.destination_hub_id) if mission.destination_hub_id else None,
+                "installed_battery_id": bat_id,
+                "installed_battery_code": bat.serial_number if bat else None,
+                "removed_battery_id": None,
+                "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
+                "battery_pct_end": mission.battery_charge_at_arrival,
+                "leg_started_at": mission.departed_at.isoformat() if mission.departed_at else None,
+                "leg_completed_at": mission.arrived_at.isoformat() if mission.arrived_at else None,
+                "technician_id": d.get("technician_id") or mission.arrival_confirmed_by,
+                "recorded_at": mission.departed_at or mission.start_time,
+            })
+
+    # Sort by recorded_at desc
+    history.sort(key=lambda x: str(x.get("recorded_at") or ""), reverse=True)
+    # Normalize datetimes
+    for item in history:
+        if hasattr(item.get("recorded_at"), "isoformat"):
+            item["recorded_at"] = item["recorded_at"].isoformat()
+
+    return history
 
 
 @router.post("/batteries", response_model=BatteryResponse, status_code=201, summary="Thêm pin mới vào kho (hỗ trợ đơn chiếc hoặc theo lô)")
