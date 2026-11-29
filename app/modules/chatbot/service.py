@@ -53,6 +53,89 @@ _RATE_LIMIT_BUCKETS: Dict[str, deque] = defaultdict(deque)
 _RATE_LIMIT_BUCKETS_MAX = 1000
 _GENAI_CLIENTS: Dict[str, Any] = {}
 
+# ── Luân phiên (Round-Robin) & Cooldown cho các Model Gemini Free Tier ────────
+# Nhóm Lite có quota Free Tier cao nhất (500 RPD / 15 RPM mỗi model) -> luân phiên ưu tiên trước
+FREE_HIGH_QUOTA_MODELS: List[str] = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+# Nhóm Flash tiêu chuẩn (20 RPD / 5 RPM mỗi model) -> dự phòng khi nhóm Lite bận/429
+FREE_SECONDARY_MODELS: List[str] = [
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
+MODEL_429_COOLDOWN_SECONDS = 60
+MODEL_429_DAILY_COOLDOWN_SECONDS = 300
+
+_MODEL_RR_COUNTER = 0
+_MODEL_COOLDOWN_UNTIL: Dict[tuple[int, str], float] = {}
+
+
+def _collect_gemini_api_keys() -> List[str]:
+    """Gom danh sách GEMINI_API_KEY + GEMINI_API_KEYS (không trùng, giữ nguyên thứ tự)."""
+    raw_items: List[str] = []
+    primary = (settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY") or "").strip()
+    if primary:
+        raw_items.append(primary)
+    extra = (getattr(settings, "GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEYS") or "").strip()
+    if extra:
+        for part in extra.split(","):
+            k = part.strip()
+            if k:
+                raw_items.append(k)
+    keys: List[str] = []
+    for k in raw_items:
+        if k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _build_rotated_model_candidates() -> List[str]:
+    """
+    Xây dựng danh sách model luân phiên (round-robin) cho mỗi request:
+    - Ưu tiên xoay vòng nhóm Free Tier quota cao (gemini-3.5-flash-lite <-> gemini-3.1-flash-lite)
+      để chia đều RPM/RPD, tránh dồn vào model 20 RPD (3.8-flash / 3.6-flash).
+    - Tự động nối thêm nhóm dự phòng (gemini-3.6-flash, gemini-3.8-flash) và GEMINI_MODEL cấu hình riêng.
+    """
+    global _MODEL_RR_COUNTER
+
+    custom_list_raw = (
+        getattr(settings, "GEMINI_FALLBACK_MODELS", "") or os.getenv("GEMINI_FALLBACK_MODELS") or ""
+    ).strip()
+    if custom_list_raw:
+        primary_pool = [m.strip() for m in custom_list_raw.split(",") if m.strip()]
+        secondary_pool: List[str] = []
+    else:
+        primary_pool = list(FREE_HIGH_QUOTA_MODELS)
+        secondary_pool = list(FREE_SECONDARY_MODELS)
+        env_model = (settings.GEMINI_MODEL or os.getenv("GEMINI_MODEL") or "").strip()
+        if env_model and env_model not in primary_pool and env_model not in secondary_pool:
+            primary_pool.insert(0, env_model)
+
+    if primary_pool:
+        offset = _MODEL_RR_COUNTER % len(primary_pool)
+        _MODEL_RR_COUNTER += 1
+        rotated_primary = primary_pool[offset:] + primary_pool[:offset]
+    else:
+        rotated_primary = []
+
+    if secondary_pool:
+        sec_offset = (_MODEL_RR_COUNTER // max(1, len(primary_pool))) % len(secondary_pool)
+        rotated_secondary = secondary_pool[sec_offset:] + secondary_pool[:sec_offset]
+    else:
+        rotated_secondary = []
+
+    ordered: List[str] = []
+    for m in rotated_primary + rotated_secondary:
+        if m and m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def _is_daily_quota_error(err_text: str) -> bool:
+    low = err_text.lower()
+    return any(tok in low for tok in ("perday", "per_day", "rpd", "daily", "requestsperday"))
+
 
 def _get_genai_client(api_key: str) -> Any:
     client = _GENAI_CLIENTS.get(api_key)
@@ -140,9 +223,9 @@ async def execute_agent_chat(
             meta=meta,
         )
 
-    # 1. Kiểm tra API Key
-    api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    # 1. Kiểm tra API Key (hỗ trợ 1 hoặc nhiều key qua GEMINI_API_KEY / GEMINI_API_KEYS)
+    api_keys = _collect_gemini_api_keys()
+    if not api_keys:
         return ChatMessageResponse(
             conversation_id=conv_id,
             reply=(
@@ -154,14 +237,7 @@ async def execute_agent_chat(
             meta=meta,
         )
 
-    primary_model = settings.GEMINI_MODEL or "gemini-3.5-flash-lite"
-    fallback_models = []
-    for m in [primary_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]:
-        if m and m not in fallback_models:
-            fallback_models.append(m)
-
-    # Tái sử dụng singleton genai.Client để giữ HTTP/TLS connection pool
-    client = _get_genai_client(api_key)
+    fallback_models = _build_rotated_model_candidates()
 
     # 2. Chuẩn bị lịch sử hội thoại (giới hạn 10 tin nhắn gần nhất)
     store_key = f"{current_user_id or 'anon'}:{conv_id}"
@@ -195,32 +271,91 @@ async def execute_agent_chat(
     merged_data: Optional[Dict[str, Any]] = None
     collected_actions: List[ChatActionItem] = []
 
-    async def call_gemini(cnts):
+    async def call_gemini(cnts, override_config: Optional[Any] = None):
+        cfg = override_config or config
+        now_ts = time.time()
+
+        # Tạo danh sách ứng viên (key_idx, api_key, model) theo thứ tự model luân phiên
+        all_candidates = [
+            (k_idx, k_val, m_name)
+            for m_name in fallback_models
+            for k_idx, k_val in enumerate(api_keys)
+        ]
+
+        ready_candidates = [
+            cand for cand in all_candidates
+            if _MODEL_COOLDOWN_UNTIL.get((cand[0], cand[2]), 0.0) <= now_ts
+        ]
+
+        if not ready_candidates:
+            # Tất cả cặp (key, model) đều đang trong cooldown 429
+            remaining_secs = [
+                max(1.0, _MODEL_COOLDOWN_UNTIL.get((cand[0], cand[2]), now_ts) - now_ts)
+                for cand in all_candidates
+            ]
+            retry_after = max(5, min(20, int(min(remaining_secs)) + 1))
+            print(
+                f"[CHATBOT] All {len(all_candidates)} Gemini (key, model) pairs are in 429 cooldown. "
+                f"retry_after={retry_after}s",
+                flush=True,
+            )
+            raise ChatRateLimitError(
+                retry_after_seconds=retry_after,
+                message="Assistant is temporarily busy.",
+            )
+
         last_err = None
-        for candidate_model in fallback_models:
+        saw_rate_limit = False
+
+        for k_idx, k_val, candidate_model in ready_candidates:
+            client = _get_genai_client(k_val)
             try:
                 return await asyncio.wait_for(
                     client.aio.models.generate_content(
                         model=candidate_model,
                         contents=cnts,
-                        config=config,
+                        config=cfg,
                     ),
                     timeout=12.5,
                 )
             except asyncio.TimeoutError as e:
                 last_err = e
+                print(
+                    f"[CHATBOT] Timeout on key#{k_idx + 1} model={candidate_model}, switching to next model...",
+                    flush=True,
+                )
                 continue
             except Exception as e:
                 last_err = e
                 err_text = str(e)
-                if any(code in err_text for code in ("503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "404", "NOT_FOUND")):
-                    continue
                 if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
-                    raise ChatRateLimitError(
-                        retry_after_seconds=30,
-                        message="Assistant is temporarily busy.",
+                    saw_rate_limit = True
+                    cd_sec = (
+                        MODEL_429_DAILY_COOLDOWN_SECONDS
+                        if _is_daily_quota_error(err_text)
+                        else MODEL_429_COOLDOWN_SECONDS
                     )
+                    _MODEL_COOLDOWN_UNTIL[(k_idx, candidate_model)] = time.time() + cd_sec
+                    print(
+                        f"[CHATBOT] 429 RESOURCE_EXHAUSTED on key#{k_idx + 1} model={candidate_model} "
+                        f"(cooldown {cd_sec}s), rotating to next model...",
+                        flush=True,
+                    )
+                    continue
+                if any(code in err_text for code in ("503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "404", "NOT_FOUND")):
+                    print(
+                        f"[CHATBOT] Transient error on key#{k_idx + 1} model={candidate_model}: {err_text[:120]}, "
+                        f"switching to next model...",
+                        flush=True,
+                    )
+                    continue
                 raise e
+
+        if saw_rate_limit:
+            raise ChatRateLimitError(
+                retry_after_seconds=15,
+                message="Assistant is temporarily busy.",
+            )
         raise last_err or RuntimeError("All Gemini fallback models timed out or are unavailable.")
 
     try:
@@ -300,15 +435,14 @@ async def execute_agent_chat(
                     system_instruction=system_instruction,
                     temperature=0.3,
                 )
-                summary_res = await client.aio.models.generate_content(
-                    model=primary_model,
-                    contents=contents + [
+                summary_res = await call_gemini(
+                    contents + [
                         types.Content(
                             role="user",
                             parts=[types.Part.from_text(text="Based on the retrieved data above, please answer the user's question clearly, thoroughly, and helpfully in English.")],
                         )
                     ],
-                    config=summary_config,
+                    override_config=summary_config,
                 )
                 final_reply = summary_res.text or "I have retrieved the requested information for you."
             except Exception:
