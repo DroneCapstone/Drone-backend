@@ -853,7 +853,7 @@ async def trigger_next_flight_incident_admin(
 # Mục 8: Order Lifecycle Proof Images & Checklists - Full Audit Trail
 # ═════════════════════════════════════════════════════════════════════════════
 
-@router.get("/orders/{order_id}/proof-images", summary="Get Order Proof Images & Checklists Audit Trail")
+@router.get("/admin/orders/{order_id}/proof-images", summary="Get Order Proof Images & Checklists Audit Trail")
 async def get_order_proof_images_audit_trail(
     order_id: str,
     db: AsyncSession = Depends(get_async_db),
@@ -906,7 +906,22 @@ async def get_order_proof_images_audit_trail(
     
     # Build response
     proof_images = order.proof_images_json if order.proof_images_json else []
-    
+
+    # Enrich technician_name
+    tech_ids = list({p.get("technician_id") for p in proof_images if p.get("technician_id")})
+    tech_map = {}
+    if tech_ids:
+        from app.modules.auth.models import User as UserModel
+        techs = await db.execute(select(UserModel).where(UserModel.id.in_(tech_ids)))
+        for t in techs.scalars():
+            tech_map[str(t.id)] = t.full_name
+    enriched_images = []
+    for img in proof_images:
+        entry = dict(img)
+        tid = entry.get("technician_id")
+        entry["technician_name"] = tech_map.get(str(tid)) if tid else None
+        enriched_images.append(entry)
+
     return {
         "order_id": order.id,
         "order_status": order.status.value if hasattr(order.status, "value") else str(order.status),
@@ -917,9 +932,9 @@ async def get_order_proof_images_audit_trail(
         "package_label": order.package_label,
         "package_type": order.package_type,
         "payload_kg": order.payload_kg,
-        "proof_images": proof_images,
-        "proof_images_count": len(proof_images),
-        "stages_recorded": sorted(list(set(p.get("stage") for p in proof_images if p.get("stage")))),
+        "proof_images": enriched_images,
+        "proof_images_count": len(enriched_images),
+        "stages_recorded": sorted(list(set(p.get("stage") for p in enriched_images if p.get("stage")))),
         "activity_logs": [
             {
                 "id": log.id,
@@ -933,3 +948,94 @@ async def get_order_proof_images_audit_trail(
             for log in activity_logs
         ],
     }
+
+
+# ── Admin Orders: Package History ────────────────────────────────────────────
+
+@router.get("/admin/orders/package-history", dependencies=[Depends(require_admin)], summary="Lịch sử xử lý hàng hóa theo Order")
+async def get_package_history(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    status: Optional[str] = Query(None, description="Lọc theo order status"),
+    hub_id: Optional[int] = Query(None, description="Lọc theo origin hoặc destination hub"),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Lịch sử xử lý hàng hóa theo Order, liên kết Mission và Flight.
+    Trả về: thông tin đơn hàng, mission tương ứng, trạng thái từng mốc (nhận/gắn/gỡ/giao),
+    hub origin/destination, hình ảnh minh chứng (proof_images_json).
+    """
+    from app.modules.missions.models import Order, OrderStatus, Mission, MissionStatus
+    from app.modules.auth.models import User as UserModel
+    from app.modules.system.models import Hub as HubModel
+
+    query = select(
+        Order,
+        Mission.id.label("mission_id"),
+        Mission.status.label("mission_status"),
+        Mission.drone_id,
+        Mission.departed_at,
+        Mission.arrived_at,
+        Mission.arrival_confirmed_at,
+    ).outerjoin(Mission, Mission.order_id == Order.id)
+
+    if status:
+        query = query.where(cast(Order.status, String).ilike(f"%{status}%"))
+    if hub_id:
+        query = query.where(
+            or_(Order.origin_hub_id == hub_id, Order.destination_hub_id == hub_id)
+        )
+    query = query.order_by(Order.created_at.desc().nullslast()).limit(limit).offset(offset)
+    rows = (await db.execute(query)).all()
+
+    # Enrich hubs
+    hub_ids = set()
+    for row in rows:
+        o = row[0]
+        if o.origin_hub_id: hub_ids.add(o.origin_hub_id)
+        if o.destination_hub_id: hub_ids.add(o.destination_hub_id)
+    hub_map = {}
+    if hub_ids:
+        hubs = await db.execute(select(HubModel).where(HubModel.id.in_(list(hub_ids))))
+        for h in hubs.scalars():
+            hub_map[h.id] = h.name
+
+    result = []
+    for row in rows:
+        o, mission_id, mission_status, drone_id, departed_at, arrived_at, arrival_confirmed_at = row
+        proof_images = o.proof_images_json or []
+        stages = sorted(list({p.get("stage") for p in proof_images if p.get("stage")}))
+
+        # Xác định package handling milestones
+        milestones = {
+            "received_at_origin": o.origin_received_at.isoformat() if o.origin_received_at else None,
+            "loaded_to_drone": next((p.get("recorded_at") for p in proof_images if p.get("stage") == "PACKAGE_LOADED_TO_DRONE"), None),
+            "unloaded_from_drone": next((p.get("recorded_at") for p in proof_images if p.get("stage") == "PACKAGE_UNLOADED_FROM_DRONE"), None),
+            "customer_pickup": o.destination_received_at.isoformat() if o.destination_received_at else None,
+        }
+
+        msn_status = mission_status.value if hasattr(mission_status, "value") else str(mission_status) if mission_status else None
+        result.append({
+            "order_id": o.id,
+            "order_status": o.status.value if hasattr(o.status, "value") else str(o.status),
+            "payment_status": o.payment_status.value if hasattr(o.payment_status, "value") else str(o.payment_status) if o.payment_status else None,
+            "receiver_name": o.receiver_name,
+            "package_type": o.package_type,
+            "payload_kg": o.payload_kg,
+            "origin_hub_id": o.origin_hub_id,
+            "origin_hub_name": hub_map.get(o.origin_hub_id) if o.origin_hub_id else None,
+            "destination_hub_id": o.destination_hub_id,
+            "destination_hub_name": hub_map.get(o.destination_hub_id) if o.destination_hub_id else None,
+            "created_at": o.created_at.isoformat() if o.created_at else None,
+            "mission_id": str(mission_id) if mission_id else None,
+            "mission_status": msn_status,
+            "drone_id": drone_id,
+            "drone_departed_at": departed_at.isoformat() if departed_at else None,
+            "drone_arrived_at": arrived_at.isoformat() if arrived_at else None,
+            "arrival_confirmed_at": arrival_confirmed_at.isoformat() if arrival_confirmed_at else None,
+            "milestones": milestones,
+            "stages_recorded": stages,
+            "proof_images_count": len(proof_images),
+            "proof_images": proof_images,
+        })
+    return result

@@ -1070,9 +1070,48 @@ async def get_admin_flight_detail(
             }
             telemetry_logs.append(checkpoint)
         
+        # Lấy MissionLegs
+        from app.modules.missions.models import MissionLeg, Incident
+        legs_res = await db.execute(
+            select(MissionLeg).where(MissionLeg.mission_id == mission.id).order_by(MissionLeg.sequence_no)
+        )
+        legs_data = []
+        for leg in legs_res.scalars().all():
+            leg_bat = await db.get(Battery, leg.battery_id) if leg.battery_id else None
+            lh1 = await db.get(Hub, leg.from_hub_id) if leg.from_hub_id else None
+            lh2 = await db.get(Hub, leg.to_hub_id) if leg.to_hub_id else None
+            legs_data.append({
+                "leg_id": leg.id,
+                "sequence_no": leg.sequence_no,
+                "from_hub_id": leg.from_hub_id,
+                "from_hub_name": lh1.name if lh1 else None,
+                "to_hub_id": leg.to_hub_id,
+                "to_hub_name": lh2.name if lh2 else None,
+                "battery_id": leg.battery_id,
+                "battery_code": leg_bat.serial_number if leg_bat else None,
+                "status": leg.status.value if hasattr(leg.status, "value") else str(leg.status) if leg.status else None,
+                "started_at": leg.started_at.isoformat() if leg.started_at else None,
+                "completed_at": leg.completed_at.isoformat() if leg.completed_at else None,
+            })
+
+        # Lấy Incidents
+        inc_res = await db.execute(
+            select(Incident).where(Incident.mission_id == str(mission.id)).order_by(Incident.id.desc())
+        )
+        incidents_data = []
+        for inc in inc_res.scalars().all():
+            incidents_data.append({
+                "id": inc.id,
+                "severity": inc.severity.value if hasattr(inc.severity, "value") else str(inc.severity) if inc.severity else None,
+                "status": inc.status.value if hasattr(inc.status, "value") else str(inc.status) if inc.status else None,
+                "description": inc.description,
+                "reported_at": inc.reported_at.isoformat() if inc.reported_at else None,
+            })
+
         return {
             "flight_id": flight_id if flight_id.startswith("FLT-") else f"FLT-{date_prefix}-{seq}",
             "mission_id": mission.id,
+            "order_id": mission.order_id,
             "drone_id": mission.drone_id,
             "route": f"{c1} -> {c2}",
             "origin_hub_id": mission.origin_hub_id,
@@ -1088,6 +1127,10 @@ async def get_admin_flight_detail(
             "battery_model": battery.battery_model if battery else None,
             "battery_charge_pct": battery.charge_level_pct if battery else None,
             "payload_weight_kg": mission.payload_weight,
+            "legs": legs_data,
+            "legs_count": len(legs_data),
+            "incidents": incidents_data,
+            "incidents_count": len(incidents_data),
             "telemetry_logs": telemetry_logs,
             "checkpoint_count": len(telemetry_logs),
         }
@@ -2150,3 +2193,250 @@ async def get_drone_daily_stats(
             for s in stats
         ],
     }
+
+
+# ── Global Battery History (Toàn hệ thống) ───────────────────────────────────
+
+@router.get("/battery-history", response_model=list, summary="Lịch sử sử dụng pin toàn hệ thống theo Mission và Leg")
+async def get_global_battery_history(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    drone_id: Optional[str] = Query(None, description="Lọc theo drone"),
+    battery_id: Optional[str] = Query(None, description="Lọc theo battery"),
+    user: CurrentUser = Depends(allow_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Lịch sử sử dụng pin toàn hệ thống, gom theo Mission và từng Leg.
+    Bao gồm: install tại Hub xuất phát, swap tại Relay Hub.
+    Trả về: Mission ID, Leg ID, Route (from→to), Battery ID, Mức pin đầu/cuối, Technician, Thời gian.
+    """
+    from app.modules.missions.models import Mission, MissionLeg, MissionLegStatus, Order
+    from app.modules.auth.models import User as UserModel
+    from app.modules.system.models import ActivityLog
+
+    # Lấy missions có battery
+    query = select(Mission).where(Mission.battery_id.isnot(None))
+    if drone_id:
+        query = query.where(Mission.drone_id == drone_id)
+    if battery_id:
+        query = query.where(Mission.battery_id == battery_id)
+    query = query.order_by(Mission.departed_at.desc().nullslast(), Mission.id.desc()).limit(limit).offset(offset)
+    missions = (await db.execute(query)).scalars().all()
+    if not missions:
+        return []
+
+    mission_ids = [m.id for m in missions]
+
+    # Legs
+    legs_result = await db.execute(
+        select(MissionLeg).where(MissionLeg.mission_id.in_(mission_ids)).order_by(MissionLeg.mission_id, MissionLeg.sequence_no)
+    )
+    legs_by_mission: dict[str, list] = {}
+    for leg in legs_result.scalars().all():
+        legs_by_mission.setdefault(leg.mission_id, []).append(leg)
+
+    # Swap activity logs
+    swap_logs_result = await db.execute(
+        select(ActivityLog).where(
+            ActivityLog.resource_type == "drone",
+            ActivityLog.action.in_(["BATTERY_SWAPPED", "BATTERY_INSTALLED_ON_DRONE", "BATTERY_INSTALLED"]),
+        ).order_by(ActivityLog.created_at.asc())
+    )
+    swap_map: dict[str, list] = {}
+    for log in swap_logs_result.scalars().all():
+        mid = (log.details_json or {}).get("mission_id")
+        if mid:
+            swap_map.setdefault(str(mid), []).append(log)
+
+    # Enrich battery, hub, technician
+    bat_ids = set()
+    hub_ids_set = set()
+    tech_ids_set = set()
+    for m in missions:
+        if m.battery_id: bat_ids.add(m.battery_id)
+        if m.origin_hub_id: hub_ids_set.add(m.origin_hub_id)
+        if m.destination_hub_id: hub_ids_set.add(m.destination_hub_id)
+        if m.arrival_confirmed_by: tech_ids_set.add(str(m.arrival_confirmed_by))
+    for legs in legs_by_mission.values():
+        for leg in legs:
+            if leg.battery_id: bat_ids.add(leg.battery_id)
+            if leg.from_hub_id: hub_ids_set.add(leg.from_hub_id)
+            if leg.to_hub_id: hub_ids_set.add(leg.to_hub_id)
+
+    bat_map = {b.id: b for b in (await db.execute(select(Battery).where(Battery.id.in_(list(bat_ids))))).scalars()}
+    from app.modules.system.models import Hub as HubModel
+    hub_map = {h.id: h.name for h in (await db.execute(select(HubModel).where(HubModel.id.in_(list(hub_ids_set))))).scalars()}
+
+    for logs in swap_map.values():
+        for log in logs:
+            if log.user_id: tech_ids_set.add(str(log.user_id))
+    tech_map = {}
+    if tech_ids_set:
+        for t in (await db.execute(select(UserModel).where(UserModel.id.in_(list(tech_ids_set))))).scalars():
+            tech_map[str(t.id)] = t.full_name
+
+    history = []
+    for mission in missions:
+        legs = legs_by_mission.get(str(mission.id), [])
+        swaps = swap_map.get(str(mission.id), [])
+
+        def build_entry(bat_id, from_hub_id, to_hub_id, leg_id, seq_no, started_at, completed_at, is_swap, swap_log):
+            d = swap_log.details_json if swap_log else {}
+            tech_id = (swap_log.user_id if swap_log else None) or mission.arrival_confirmed_by
+            bat = bat_map.get(bat_id) if bat_id else None
+            return {
+                "action": "swap" if is_swap else "install",
+                "stage": "BATTERY_SWAPPED" if is_swap else "BATTERY_INSTALLED_ON_DRONE",
+                "mission_id": mission.id,
+                "order_id": mission.order_id,
+                "leg_id": leg_id,
+                "leg_sequence_no": seq_no,
+                "drone_id": mission.drone_id,
+                "from_hub_id": from_hub_id,
+                "from_hub_name": hub_map.get(from_hub_id) if from_hub_id else None,
+                "to_hub_id": to_hub_id,
+                "to_hub_name": hub_map.get(to_hub_id) if to_hub_id else None,
+                "installed_battery_id": bat_id,
+                "installed_battery_code": bat.serial_number if bat else None,
+                "battery_model": bat.battery_model if bat else None,
+                "removed_battery_id": d.get("removed_battery_id"),
+                "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
+                "battery_pct_end": mission.battery_charge_at_arrival if (not legs or seq_no == len(legs)) else None,
+                "leg_started_at": started_at.isoformat() if started_at else None,
+                "leg_completed_at": completed_at.isoformat() if completed_at else None,
+                "technician_id": str(tech_id) if tech_id else None,
+                "technician_name": tech_map.get(str(tech_id)) if tech_id else None,
+                "recorded_at": (started_at or mission.departed_at or mission.start_time),
+            }
+
+        if legs:
+            for leg in legs:
+                is_swap = leg.sequence_no > 1
+                swap_log = next((s for s in swaps if (s.details_json or {}).get("leg_id") == leg.id), None)
+                history.append(build_entry(
+                    leg.battery_id or mission.battery_id,
+                    leg.from_hub_id, leg.to_hub_id,
+                    leg.id, leg.sequence_no,
+                    leg.started_at, leg.completed_at,
+                    is_swap, swap_log,
+                ))
+        else:
+            swap_log = swaps[0] if swaps else None
+            history.append(build_entry(
+                mission.battery_id,
+                mission.origin_hub_id, mission.destination_hub_id,
+                None, 1,
+                mission.departed_at, mission.arrived_at,
+                False, swap_log,
+            ))
+
+    history.sort(key=lambda x: str(x.get("recorded_at") or ""), reverse=True)
+    for item in history:
+        if hasattr(item.get("recorded_at"), "isoformat"):
+            item["recorded_at"] = item["recorded_at"].isoformat()
+    return history
+
+
+# ── Global Work Orders ────────────────────────────────────────────────────────
+
+@router.get("/work-orders", response_model=list, summary="Danh sách Work Order toàn hệ thống")
+async def get_global_work_orders(
+    status: Optional[str] = Query(None, description="Lọc: Pending | In Progress | Completed"),
+    drone_id: Optional[str] = Query(None, description="Lọc theo drone"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    user: CurrentUser = Depends(allow_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Danh sách tất cả Work Order toàn hệ thống. Tránh FE phải gọi API theo từng Drone."""
+    from app.modules.auth.models import User as UserModel
+    from sqlalchemy import cast, String
+
+    query = select(
+        WorkOrder,
+        Drone.name.label("drone_code"),
+        Drone.model.label("drone_model"),
+        UserModel.full_name.label("technician_name"),
+    ).outerjoin(Drone, WorkOrder.drone_id == Drone.id).outerjoin(
+        UserModel, cast(WorkOrder.technician_id, String) == UserModel.id
+    )
+    if status:
+        query = query.where(cast(WorkOrder.status, String).ilike(f"%{status}%"))
+    if drone_id:
+        query = query.where(WorkOrder.drone_id == drone_id)
+    query = query.order_by(WorkOrder.id.desc()).limit(limit).offset(offset)
+    rows = (await db.execute(query)).all()
+
+    result = []
+    for wo, drone_code, drone_model, tech_name in rows:
+        d = wo.__dict__.copy()
+        d.pop("_sa_instance_state", None)
+        d["drone_code"] = drone_code
+        d["drone_model"] = drone_model
+        d["technician_name"] = tech_name
+        d["status"] = wo.status.value if hasattr(wo.status, "value") else str(wo.status)
+        result.append(d)
+    return result
+
+
+# ── Global Maintenance Alerts ─────────────────────────────────────────────────
+
+@router.get("/maintenance-alerts", response_model=list, summary="Danh sách cảnh báo bảo trì toàn hệ thống")
+async def get_global_maintenance_alerts(
+    status: Optional[str] = Query(None, description="Lọc: Pending | Acknowledged | Resolved"),
+    drone_id: Optional[str] = Query(None, description="Lọc theo drone"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    user: CurrentUser = Depends(allow_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Danh sách cảnh báo bảo trì toàn hệ thống.
+    Liên kết Work Order, Drone, Mission, Hub.
+    """
+    from app.modules.auth.models import User as UserModel
+    from app.modules.system.models import Hub as HubModel
+
+    query = select(
+        MaintenanceAlert,
+        Drone.name.label("drone_code"),
+        Drone.model.label("drone_model"),
+        Drone.current_hub_id.label("hub_id"),
+        HubModel.name.label("hub_name"),
+        WorkOrder.status.label("work_order_status"),
+        WorkOrder.action_taken.label("work_order_action"),
+    ).outerjoin(Drone, MaintenanceAlert.drone_id == Drone.id
+    ).outerjoin(HubModel, Drone.current_hub_id == HubModel.id
+    ).outerjoin(WorkOrder, MaintenanceAlert.work_order_id == WorkOrder.id)
+
+    if status:
+        query = query.where(MaintenanceAlert.status.ilike(f"%{status}%"))
+    if drone_id:
+        query = query.where(MaintenanceAlert.drone_id == drone_id)
+    query = query.order_by(MaintenanceAlert.id.desc()).limit(limit).offset(offset)
+    rows = (await db.execute(query)).all()
+
+    result = []
+    for alert, drone_code, drone_model, hub_id, hub_name, wo_status, wo_action in rows:
+        result.append({
+            "id": alert.id,
+            "drone_id": alert.drone_id,
+            "drone_code": drone_code,
+            "drone_model": drone_model,
+            "hub_id": hub_id,
+            "hub_name": hub_name,
+            "source": alert.source,
+            "title": alert.title,
+            "description": alert.description,
+            "status": alert.status,
+            "work_order_id": alert.work_order_id,
+            "work_order_status": wo_status.value if hasattr(wo_status, "value") else wo_status,
+            "work_order_action": wo_action,
+            "mission_id": alert.mission_id,
+            "incident_id": alert.incident_id,
+            "created_at": alert.created_at.isoformat() if alert.created_at else None,
+            "handled_at": alert.handled_at.isoformat() if alert.handled_at else None,
+            "handled_by": alert.handled_by,
+        })
+    return result
