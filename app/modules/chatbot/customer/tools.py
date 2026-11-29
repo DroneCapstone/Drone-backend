@@ -38,6 +38,7 @@ except (ImportError, ModuleNotFoundError):
     types = None
 
 from app.modules.missions.models import (
+    Incident,
     Order,
     Mission,
     OrderStatus,
@@ -892,6 +893,18 @@ async def tool_check_cancellation_eligibility(
     if order.status == OrderStatus.CANCELLED:
         eligible = False
         reason = "This order is already in CANCELLED status."
+    elif (
+        order.payment_status == PaymentStatus.PAID
+        and order.status == OrderStatus.AWAITING_DROP_OFF
+        and order.origin_received_at is None
+        and not (mission and mission.status != MissionStatus.CANCELLED)
+    ):
+        eligible = True
+        reason = (
+            "The order is paid but the package has not been handed over at the Origin Hub and no flight is scheduled, "
+            "so it can be cancelled in Order Details and is refunded 100% automatically (about 1-3 business days). "
+            "To use a different hub, choose the reason 'I want to use a different Hub' and then create a new order."
+        )
     elif order.status != OrderStatus.PENDING:
         eligible = False
         reason = f"The order is currently in '{order.status.value}' status and cannot be cancelled."
@@ -910,7 +923,7 @@ async def tool_check_cancellation_eligibility(
         reason = "The order is currently PENDING and has not been handed over at the Origin Hub, so cancellation can be requested."
 
     refund_policy_note = (
-        "Note: Detailed refund policy for paid orders (PAID) is not currently published as an official policy in the system (POLICY_NOT_DEFINED)."
+        "Refund rules: see get_help_policy topic 'refund_and_compensation'. Paid orders cancelled before drop-off are refunded 100%."
         if order.payment_status == PaymentStatus.PAID
         else None
     )
@@ -923,7 +936,7 @@ async def tool_check_cancellation_eligibility(
         "payment_status": order.payment_status.value if order.payment_status else "UNPAID",
         "can_cancel": eligible,
         "reason": reason,
-        "refund_policy_code": "POLICY_NOT_DEFINED" if order.payment_status == PaymentStatus.PAID else None,
+        "refund_policy_code": "REFUND_AND_COMPENSATION" if order.payment_status == PaymentStatus.PAID else None,
         "refund_policy_note": refund_policy_note,
         "_actions": [
             {
@@ -931,6 +944,91 @@ async def tool_check_cancellation_eligibility(
                 "label": "View delivery",
                 "href": f"/customer/deliveries/{order.id}",
             }
+        ],
+    }
+
+
+async def tool_get_order_incident_info(
+    db: AsyncSession,
+    order_id: Optional[str] = None,
+    current_user_id: Optional[str] = None,
+    **kwargs,
+) -> Dict[str, Any]:
+    """19. Tình trạng sự cố của đơn (nếu có): hàng đang ở đâu, đã/đang xử lý gì, khách nên làm gì tiếp."""
+    found = await _find_customer_order(db, current_user_id=current_user_id, order_id=order_id, include_cancelled=True)
+    if not found["ok"]:
+        return found["error_payload"]
+    order: Order = found["order"]
+
+    missions = (await db.execute(
+        select(Mission).where(Mission.order_id == order.id).order_by(Mission.id.desc())
+    )).scalars().all()
+    mission = missions[0] if missions else None
+    incidents = []
+    if missions:
+        incidents = (await db.execute(
+            select(Incident).where(Incident.mission_id.in_([m.id for m in missions]))
+            .order_by(Incident.reported_at.desc()).limit(3)
+        )).scalars().all()
+
+    def _val(v):
+        return v.value if hasattr(v, "value") else v
+
+    mission_status = _val(mission.status) if mission else None
+    incident_return = bool(mission and mission_status in ("Incident return", "Failed"))
+    weather_delay = False
+    for cp in (mission.checkpoints_json or []) if mission else []:
+        if isinstance(cp, dict) and str(cp.get("reason_type", "")).upper() == "WEATHER_SAFETY":
+            weather_delay = True
+            break
+    latest = incidents[0] if incidents else None
+    has_problem = bool(latest or incident_return or order.replan_required_at or weather_delay)
+
+    holding_hub = None
+    if mission and (incident_return or order.replan_required_at) and mission.destination_hub_id:
+        holding_hub = _hub_dict(await db.get(Hub, mission.destination_hub_id))
+    elif order.status == OrderStatus.AT_HUB and order.origin_hub_id:
+        holding_hub = _hub_dict(await db.get(Hub, order.origin_hub_id))
+
+    cancelled = order.status == OrderStatus.CANCELLED
+    steps: List[str] = []
+    if cancelled and order.refund_amount:
+        steps.append("The order was cancelled and a refund is being processed (about 1-3 business days).")
+    elif has_problem:
+        steps.append("Your package is safe and secured; no action is needed from you right now.")
+        if order.replan_required_at and not cancelled:
+            steps.append("The operator is arranging a replacement flight; you will get a notification with the new schedule.")
+        steps.append("The recipient should not go to the hub until the 'ready for pickup' email or notification arrives.")
+        steps.append("If the package is confirmed lost or damaged, support starts refund/compensation handling (see policy refund_and_compensation).")
+    else:
+        steps.append("No incident is recorded for this order. Use get_customer_delivery_status to check its current progress.")
+
+    return {
+        "type": "order_status",
+        "success": True,
+        "order_id": order.id,
+        "has_incident_or_delay": has_problem,
+        "order_status": _val(order.status),
+        "mission_status": mission_status,
+        "delay_reason": "weather" if weather_delay else ("technical_incident" if (latest or incident_return) else None),
+        "incident_status": _val(latest.status) if latest else None,
+        "incident_reported_at": latest.reported_at.isoformat() if latest and latest.reported_at else None,
+        "compensation_pct": getattr(latest, "compensation_pct", None) if latest else None,
+        "package_held_at_hub": holding_hub,
+        "replacement_flight_pending": bool(order.replan_required_at) and not cancelled,
+        "refund_amount": float(order.refund_amount) if order.refund_amount else None,
+        "next_steps": steps,
+        "_actions": [
+            {
+                "type": "OPEN_ORDER",
+                "label": "View delivery",
+                "href": f"/customer/deliveries/{order.id}",
+            },
+            {
+                "type": "OPEN_HELP",
+                "label": "View Help & Policies",
+                "href": "/customer/help",
+            },
         ],
     }
 
@@ -1109,7 +1207,9 @@ def get_customer_gemini_tools() -> list:
                         "Look up system user guides or service policies by topic: "
                         "'order_creation', 'hub_to_hub', 'package_rules', 'pricing', 'delivery_modes', "
                         "'handover_deadline', 'payment', 'fragile', 'insurance', 'cancellation', "
-                        "'notifications', 'collection', or undefined-policy topics such as 'prohibited_items', "
+                        "'notifications', 'collection', 'order_incident' (what to do when an order has a problem/delay), "
+                        "'refund_and_compensation', 'change_hub_or_address' (change pickup/delivery hub after ordering), "
+                        "or undefined-policy topics such as 'prohibited_items', "
                         "'insurance_coverage', 'hub_operating_hours', 'recipient_verification', 'express_sla', 'support_contact'."
                     ),
                     parameters=types.Schema(
@@ -1197,6 +1297,19 @@ def get_customer_gemini_tools() -> list:
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="get_order_incident_info",
+                    description=(
+                        "Check whether an order has an incident, delay (technical or weather), emergency landing or lost/damaged package: "
+                        "where the package is now, replacement-flight status, refund/compensation info and suggested next steps."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "order_id": types.Schema(type=types.Type.STRING, description="Order ID (optional, defaults to the latest order).")
+                        },
+                    ),
+                ),
+                types.FunctionDeclaration(
                     name="get_my_notifications",
                     description="View the list of recent notifications for the signed-in customer.",
                     parameters=types.Schema(
@@ -1235,6 +1348,7 @@ CUSTOMER_TOOLS_MAP = {
     "get_handover_status": tool_get_handover_status,
     "get_delivery_eta": tool_get_delivery_eta,
     "check_cancellation_eligibility": tool_check_cancellation_eligibility,
+    "get_order_incident_info": tool_get_order_incident_info,
     "get_my_notifications": tool_get_my_notifications,
     "get_profile": tool_get_profile,
     # Aliases giữ tương thích ngược

@@ -18,6 +18,7 @@ Nâng cấp theo `DroneOptAI_Customer_Chatbot_FE_BE_Sync_Spec` v1.1:
 """
 
 import os
+import re
 import time
 import uuid
 import asyncio
@@ -136,6 +137,69 @@ def _is_daily_quota_error(err_text: str) -> bool:
     low = err_text.lower()
     return any(tok in low for tok in ("perday", "per_day", "rpd", "daily", "requestsperday"))
 
+# ── Tốc độ & hạn mức Gemini ───────────────────────────────────────────────────
+LLM_CALL_TIMEOUT_S = 10.0      # timeout cho mỗi lần gọi 1 model
+LLM_TOTAL_BUDGET_S = 30.0      # tổng thời gian tối đa cho các lần thử model của 1 lượt gọi
+MAX_OUTPUT_TOKENS = 900
+
+# ── Ngôn ngữ trả lời ──────────────────────────────────────────────────────────
+_VI_DIACRITICS = re.compile(
+    "[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", re.IGNORECASE
+)
+# Tiếng Việt gõ không dấu (vd: "toi muon doi hub")
+_VI_PLAIN_WORDS = re.compile(
+    r"\b(toi|minh|khong|duoc|muon|lam sao|the nao|bao nhieu|don hang|giao hang|nhan hang|thanh toan|hoan tien|"
+    r"huy don|su co|xin chao|cam on|giup|phi ship|diem giao|diem nhan)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_language(message: str, history: Optional[List[ChatHistoryItem]] = None) -> str:
+    """Trả về 'vi' nếu người dùng viết tiếng Việt (có dấu hoặc không dấu), ngược lại 'en'."""
+    if _VI_DIACRITICS.search(message) or _VI_PLAIN_WORDS.search(message):
+        return "vi"
+    for item in reversed(history or []):
+        if item.role.lower() == "user":
+            return "vi" if (_VI_DIACRITICS.search(item.content) or _VI_PLAIN_WORDS.search(item.content)) else "en"
+    return "en"
+
+
+_TEXTS = {
+    "busy": {
+        "en": "Assistant is temporarily busy. Please try again in a moment.",
+        "vi": "Trợ lý đang xử lý nhiều yêu cầu. Vui lòng thử lại sau ít giây.",
+    },
+    "busy_local": {
+        "en": "You are sending messages too quickly. Please wait a moment before asking again.",
+        "vi": "Bạn gửi tin nhắn hơi nhanh. Vui lòng chờ một chút rồi hỏi tiếp nhé.",
+    },
+    "unclear": {
+        "en": "Sorry, I did not quite understand your request. Could you please clarify?",
+        "vi": "Xin lỗi, mình chưa hiểu rõ yêu cầu của bạn. Bạn có thể nói rõ hơn được không?",
+    },
+    "retrieved": {
+        "en": "I have retrieved the requested information for you.",
+        "vi": "Mình đã tra cứu xong thông tin bạn yêu cầu.",
+    },
+    "error": {
+        "en": "Sorry, I could not reach the AI service right now. Please try again in a moment.",
+        "vi": "Xin lỗi, hiện mình chưa kết nối được với dịch vụ AI. Vui lòng thử lại sau ít phút.",
+    },
+    "summarize": {
+        "en": "Based on the retrieved data above, please answer the user's question clearly and helpfully in English.",
+        "vi": "Dựa trên dữ liệu đã tra cứu ở trên, hãy trả lời câu hỏi của khách hàng rõ ràng, hữu ích và HOÀN TOÀN bằng tiếng Việt.",
+    },
+}
+
+
+def _language_directive(lang: str) -> str:
+    if lang == "vi":
+        return (
+            "\n\nLANGUAGE (HIGHEST PRIORITY): The customer is writing in Vietnamese. Reply ENTIRELY in natural, friendly "
+            "Vietnamese (translate any English text returned by tools; keep order IDs, hub names and VND amounts unchanged)."
+        )
+    return "\n\nLANGUAGE: Reply in the same language the customer uses (default English)."
+
 
 def _get_genai_client(api_key: str) -> Any:
     client = _GENAI_CLIENTS.get(api_key)
@@ -160,7 +224,7 @@ class ChatRateLimitError(Exception):
         super().__init__(message)
 
 
-def check_rate_limit(rate_key: str) -> None:
+def check_rate_limit(rate_key: str, lang: str = "en") -> None:
     """Kiểm tra tần suất gửi tin nhắn theo user_id hoặc IP."""
     now = time.time()
     if len(_RATE_LIMIT_BUCKETS) > _RATE_LIMIT_BUCKETS_MAX:
@@ -176,7 +240,7 @@ def check_rate_limit(rate_key: str) -> None:
         retry_after = max(int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest)) + 1, 5)
         raise ChatRateLimitError(
             retry_after_seconds=retry_after,
-            message="Assistant is temporarily busy. Please wait before sending another message.",
+            message=_TEXTS["busy_local"][lang],
         )
     bucket.append(now)
 
@@ -202,9 +266,12 @@ async def execute_agent_chat(
     req_id = f"req_{uuid.uuid4().hex[:10]}"
     meta = ChatMeta(request_id=req_id)
 
+    lang = detect_language(message, history)
+    system_instruction = system_instruction + _language_directive(lang)
+
     # Kiểm tra Rate Limit theo user/IP trước khi gọi Gemini
     effective_rate_key = rate_limit_key or (f"user:{current_user_id}" if current_user_id else f"conv:{conv_id}")
-    check_rate_limit(effective_rate_key)
+    check_rate_limit(effective_rate_key, lang)
 
     # 0. Kiểm tra xem thư viện google-genai đã được cài đặt chưa
     if not GENAI_AVAILABLE:
@@ -265,11 +332,14 @@ async def execute_agent_chat(
         system_instruction=system_instruction,
         tools=gemini_tools if gemini_tools else None,
         temperature=0.2,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
     )
 
     tools_called: List[str] = []
     merged_data: Optional[Dict[str, Any]] = None
     collected_actions: List[ChatActionItem] = []
+
+    deadline = time.monotonic() + LLM_TOTAL_BUDGET_S
 
     async def call_gemini(cnts, override_config: Optional[Any] = None):
         cfg = override_config or config
@@ -301,13 +371,16 @@ async def execute_agent_chat(
             )
             raise ChatRateLimitError(
                 retry_after_seconds=retry_after,
-                message="Assistant is temporarily busy.",
+                message=_TEXTS["busy"][lang],
             )
 
         last_err = None
         saw_rate_limit = False
 
         for k_idx, k_val, candidate_model in ready_candidates:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                break  # hết ngân sách thời gian: không thử thêm model
             client = _get_genai_client(k_val)
             try:
                 return await asyncio.wait_for(
@@ -316,7 +389,7 @@ async def execute_agent_chat(
                         contents=cnts,
                         config=cfg,
                     ),
-                    timeout=12.5,
+                    timeout=min(LLM_CALL_TIMEOUT_S, remaining),
                 )
             except asyncio.TimeoutError as e:
                 last_err = e
@@ -354,7 +427,7 @@ async def execute_agent_chat(
         if saw_rate_limit:
             raise ChatRateLimitError(
                 retry_after_seconds=15,
-                message="Assistant is temporarily busy.",
+                message=_TEXTS["busy"][lang],
             )
         raise last_err or RuntimeError("All Gemini fallback models timed out or are unavailable.")
 
@@ -368,52 +441,57 @@ async def execute_agent_chat(
 
             # Nếu Gemini không yêu cầu gọi tool nữa, lấy câu trả lời văn bản
             if not response.function_calls:
-                final_reply = (
-                    response.text
-                    or "Sorry, I did not quite understand your request. Could you please clarify?"
-                )
+                final_reply = response.text or _TEXTS["unclear"][lang]
                 break
 
             # Nếu Gemini yêu cầu gọi Tools:
             if response.candidates and response.candidates[0].content:
                 contents.append(response.candidates[0].content)
 
-            function_response_parts: List[Any] = []
-
-            for call in response.function_calls:
+            async def run_tool(call):
                 call_name = call.name
                 call_args = call.args or {}
-                tools_called.append(call_name)
-
                 func = tools_map.get(call_name)
-                if func:
+                if not func:
+                    return call_name, {
+                        "type": "generic_answer",
+                        "code": "TOOL_UNAVAILABLE",
+                        "error": f"Tool '{call_name}' does not exist in the system.",
+                    }
+                try:
                     if db is not None:
                         raw_result = await func(db=db, current_user_id=current_user_id, **call_args)
                     else:
                         from app.database.db import AsyncSessionLocal
                         async with AsyncSessionLocal() as tool_db:
                             raw_result = await func(db=tool_db, current_user_id=current_user_id, **call_args)
-                    if isinstance(raw_result, dict):
-                        tool_result = dict(raw_result)
-                        raw_actions = tool_result.pop("_actions", None) or []
-                        for act in raw_actions:
-                            if isinstance(act, dict) and act.get("type") and act.get("label"):
-                                collected_actions.append(ChatActionItem(**act))
-                        if merged_data is None:
-                            merged_data = dict(tool_result)
-                        else:
-                            for k, v in tool_result.items():
-                                if k == "type" and merged_data.get("type"):
-                                    continue
-                                merged_data[k] = v
+                except Exception as tool_err:
+                    print(f"[CHATBOT] Tool {call_name} failed: {tool_err}")
+                    return call_name, {"type": "generic_answer", "code": "TOOL_ERROR", "error": "Tool failed, please answer with what you know or ask the user to retry."}
+                return call_name, raw_result
+
+            # Các tool độc lập nên chạy song song (mỗi tool dùng session DB riêng) để giảm độ trễ
+            for call in response.function_calls:
+                tools_called.append(call.name)
+            results = await asyncio.gather(*(run_tool(c) for c in response.function_calls))
+
+            function_response_parts: List[Any] = []
+            for call_name, raw_result in results:
+                if isinstance(raw_result, dict):
+                    tool_result = dict(raw_result)
+                    raw_actions = tool_result.pop("_actions", None) or []
+                    for act in raw_actions:
+                        if isinstance(act, dict) and act.get("type") and act.get("label"):
+                            collected_actions.append(ChatActionItem(**act))
+                    if merged_data is None:
+                        merged_data = dict(tool_result)
                     else:
-                        tool_result = {"result": raw_result}
+                        for k, v in tool_result.items():
+                            if k == "type" and merged_data.get("type"):
+                                continue
+                            merged_data[k] = v
                 else:
-                    tool_result = {
-                        "type": "generic_answer",
-                        "code": "TOOL_UNAVAILABLE",
-                        "error": f"Tool '{call_name}' does not exist in the system.",
-                    }
+                    tool_result = {"result": raw_result}
 
                 function_response_parts.append(
                     types.Part.from_function_response(
@@ -439,14 +517,14 @@ async def execute_agent_chat(
                     contents + [
                         types.Content(
                             role="user",
-                            parts=[types.Part.from_text(text="Based on the retrieved data above, please answer the user's question clearly, thoroughly, and helpfully in English.")],
+                            parts=[types.Part.from_text(text=_TEXTS["summarize"][lang])],
                         )
                     ],
                     override_config=summary_config,
                 )
-                final_reply = summary_res.text or "I have retrieved the requested information for you."
+                final_reply = summary_res.text or _TEXTS["retrieved"][lang]
             except Exception:
-                final_reply = "I have retrieved the requested information for you."
+                final_reply = _TEXTS["retrieved"][lang]
 
         # Đảm bảo `data` luôn có trường `type` chuẩn để FE render không cần regex
         if merged_data is None:
@@ -482,13 +560,10 @@ async def execute_agent_chat(
     except ChatRateLimitError:
         raise
     except Exception as e:
-        error_msg = str(e)
+        print(f"[CHATBOT] AI service error: {e}")
         return ChatMessageResponse(
             conversation_id=conv_id,
-            reply=(
-                f"**An error occurred while connecting to the AI service:** `{error_msg}`\n\n"
-                "Please try again in a moment."
-            ),
+            reply=_TEXTS["error"][lang],
             tools_called=tools_called,
             data={"type": "generic_answer", "code": "AI_UNAVAILABLE"},
             actions=[],

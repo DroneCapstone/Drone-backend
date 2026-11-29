@@ -1,19 +1,55 @@
 {
   "package_categories": [
-    { "value": "food", "label": "Food", "label_vi": "Food & Beverages" },
-    { "value": "documents", "label": "Documents", "label_vi": "Documents & Files" },
-    { "value": "electronics", "label": "Electronics", "label_vi": "Electronics" },
-    { "value": "medical", "label": "Medical supplies", "label_vi": "Medical Supplies" },
-    { "value": "clothing", "label": "Clothing", "label_vi": "Clothing & Apparel" },
-    { "value": "household", "label": "Household goods", "label_vi": "Household Goods" },
-    { "value": "fragile", "label": "Fragile items", "label_vi": "Fragile Items (+15% Core Fee)" },
-    { "value": "other", "label": "Other", "label_vi": "Other" }
+    {
+      "value": "food",
+      "label": "Food",
+      "label_vi": "Food & Beverages"
+    },
+    {
+      "value": "documents",
+      "label": "Documents",
+      "label_vi": "Documents & Files"
+    },
+    {
+      "value": "electronics",
+      "label": "Electronics",
+      "label_vi": "Electronics"
+    },
+    {
+      "value": "medical",
+      "label": "Medical supplies",
+      "label_vi": "Medical Supplies"
+    },
+    {
+      "value": "clothing",
+      "label": "Clothing",
+      "label_vi": "Clothing & Apparel"
+    },
+    {
+      "value": "household",
+      "label": "Household goods",
+      "label_vi": "Household Goods"
+    },
+    {
+      "value": "fragile",
+      "label": "Fragile items",
+      "label_vi": "Fragile Items (+15% Core Fee)"
+    },
+    {
+      "value": "other",
+      "label": "Other",
+      "label_vi": "Other"
+    }
   ],
   "package_sizes": [
     {
       "size": "S",
       "max_payload_kg": 1.0,
-      "max_dimensions_cm": { "length": 20, "width": 20, "height": 15 },
+      "max_dimensions_cm": {
+        "length": 20,
+        "width": 20,
+        "height": 15
+      },
       "dimensions_display": "20 × 20 × 15 cm",
       "description": "Small documents, food boxes and compact items.",
       "description_vi": "Small documents, meal boxes, and compact items (≤ 1 kg)."
@@ -21,7 +57,11 @@
     {
       "size": "M",
       "max_payload_kg": 3.0,
-      "max_dimensions_cm": { "length": 30, "width": 25, "height": 20 },
+      "max_dimensions_cm": {
+        "length": 30,
+        "width": 25,
+        "height": 20
+      },
       "dimensions_display": "30 × 25 × 20 cm",
       "description": "Standard parcels and small electronics.",
       "description_vi": "Standard parcels and small electronics (≤ 3 kg)."
@@ -29,7 +69,11 @@
     {
       "size": "L",
       "max_payload_kg": 5.0,
-      "max_dimensions_cm": { "length": 40, "width": 30, "height": 25 },
+      "max_dimensions_cm": {
+        "length": 40,
+        "width": 30,
+        "height": 25
+      },
       "dimensions_display": "40 × 30 × 25 cm",
       "description": "Medium packages and household items.",
       "description_vi": "Medium packages and household items (≤ 5 kg)."
@@ -37,7 +81,11 @@
     {
       "size": "XL",
       "max_payload_kg": 10.0,
-      "max_dimensions_cm": { "length": 50, "width": 40, "height": 30 },
+      "max_dimensions_cm": {
+        "length": 50,
+        "width": 40,
+        "height": 30
+      },
       "dimensions_display": "50 × 40 × 30 cm",
       "description": "Largest package size accepted by the network.",
       "description_vi": "Largest package size accepted by the Drone network (≤ 10 kg)."
@@ -57,14 +105,38 @@
       "note": "All surcharges are calculated from CoreFee, not compounded."
     },
     "tiers": [
-      { "size": "S", "max_payload_kg": 1.0, "base_fee": 20000, "rate_per_km": 4000, "rate_per_kg": 3000 },
-      { "size": "M", "max_payload_kg": 3.0, "base_fee": 30000, "rate_per_km": 5000, "rate_per_kg": 4000 },
-      { "size": "L", "max_payload_kg": 5.0, "base_fee": 45000, "rate_per_km": 6000, "rate_per_kg": 5000 },
-      { "size": "XL", "max_payload_kg": 10.0, "base_fee": 65000, "rate_per_km": 8000, "rate_per_kg": 6000 }
+      {
+        "size": "S",
+        "max_payload_kg": 1.0,
+        "base_fee": 20000,
+        "rate_per_km": 4000,
+        "rate_per_kg": 3000
+      },
+      {
+        "size": "M",
+        "max_payload_kg": 3.0,
+        "base_fee": 30000,
+        "rate_per_km": 5000,
+        "rate_per_kg": 4000
+      },
+      {
+        "size": "L",
+        "max_payload_kg": 5.0,
+        "base_fee": 45000,
+        "rate_per_km": 6000,
+        "rate_per_kg": 5000
+      },
+      {
+        "size": "XL",
+        "max_payload_kg": 10.0,
+        "base_fee": 65000,
+        "rate_per_km": 8000,
+        "rate_per_kg": 6000
+      }
     ],
     "surcharges": {
       "fragile_rate": 0.15,
-      "insurance_rate": 0.10,
+      "insurance_rate": 0.1,
       "express_rate": 0.25,
       "scheduled_rate": 0.0
     }
@@ -188,8 +260,8 @@
     "cancellation": {
       "key": "cancellation",
       "title": "Cancellation Policy",
-      "summary": "Eligibility conditions for order cancellation.",
-      "content": "An order can only be requested for cancellation while it is in PENDING status, has not yet been handed over at the Origin Hub, and has not entered an active flight mission. To confirm whether a specific order can be cancelled, the system checks the live status of that order directly."
+      "summary": "When an order can be cancelled, and whether it is refunded.",
+      "content": "1) Unpaid order in PENDING status: the customer can cancel it in Order Details. 2) Paid order that is still waiting for drop-off (AWAITING_DROP_OFF), has not been handed over at the Origin Hub and has no flight mission yet: the customer can cancel it in Order Details and it is refunded 100% automatically via PayOS (the money reaches the bank account in about 1-3 business days). 3) Once the package has been handed over at the Origin Hub or a flight mission exists, the customer can no longer cancel directly; contact Customer Support for a review. To check a specific order, the system reads its live status."
     },
     "notifications": {
       "key": "notifications",
@@ -202,12 +274,29 @@
       "title": "Destination Hub Collection",
       "summary": "Rules once a package arrives at the Destination Hub.",
       "content": "A package is only 'Ready for collection' once the order/handover status confirms arrival at the Destination Hub. After arrival, the system sends pickup reminders every 5 hours; if uncollected after 5 days, the shipment will be cancelled under operational rules."
+    },
+    "order_incident": {
+      "key": "order_incident",
+      "title": "What to do when an order has a problem",
+      "summary": "Standard handling when a flight has a technical issue, emergency landing, bad weather or delay.",
+      "content": "Your package is safe: if a drone has a technical problem or must land early, it lands at the nearest hub (or a recovery team brings it back) and the package is secured there. What happens next: (1) The sender and the recipient are notified in the app and by email. (2) The operator arranges a replacement flight and you get a new schedule notification; the order shows as delayed and stays trackable in Order Details. (3) The recipient should NOT go to the hub until the 'ready for pickup' email/notification arrives. (4) If the package is confirmed lost or damaged, the order is cancelled and support starts refund/compensation handling (see topic refund_and_compensation). (5) If a delay is caused by weather, the system sends a route-change/delay notice with the reason and, when available, a new estimated arrival time. (6) For anything urgent, open Help & Policies to contact Customer Support. The customer usually does not need to do anything while the team handles the incident."
+    },
+    "refund_and_compensation": {
+      "key": "refund_and_compensation",
+      "title": "Refund and compensation",
+      "summary": "How refunds and late/lost/damaged compensation are handled.",
+      "content": "Automatic full refund: a paid order cancelled before the package is handed over at the Origin Hub (and before any flight is scheduled) is refunded 100% via PayOS, arriving in about 1-3 business days. Late delivery caused by DroneOptAI after a confirmed deadline: under 60 minutes 0%; 60 to 120 minutes 20%; above 120 minutes 50% of the eligible fee. For EXPRESS orders whose route was changed, the Express surcharge (25% of core fee) is refunded when the delay is caused by weather, and the Express surcharge plus 20% of core fee when the delay is caused by dispatch decisions; these are calculated automatically when the package arrives. Parcel lost: 100% of eligible delivery charges; minor damage but usable: 50%; severe damage making goods unusable: 100%. Actual goods value is reviewed separately based on evidence, packaging and insurance. Weather-only delay is not automatically eligible for a delay refund; if the service becomes impossible and no alternative is accepted, a full refund may be reviewed. Late drop-off, wrong order details, invalid parcels, or uncollected parcels caused by the customer are generally not refundable. Final decisions on compensation are made by Customer Support after review; never promise an amount."
+    },
+    "change_hub_or_address": {
+      "key": "change_hub_or_address",
+      "title": "Changing pickup or delivery hub after ordering",
+      "summary": "Orders cannot be edited after creation; cancel and re-order instead.",
+      "content": "The origin hub, destination hub and recipient of an order cannot be edited after the order is created. If the order is unpaid (PENDING): cancel it in Order Details and create a new order with the new hubs. If the order is paid but still awaiting drop-off (package not yet handed over at the Origin Hub, no flight scheduled): cancel it in Order Details, choose the reason 'I want to use a different Hub'; it is refunded 100% automatically (about 1-3 business days) and you can immediately create a new order with the new origin/destination hubs. If the package was already handed over or a flight is scheduled, the order can no longer be changed or cancelled directly; contact Customer Support."
     }
   },
   "undefined_policies": {
     "prohibited_items": null,
     "insurance_coverage": null,
-    "cancellation_refund_detail": null,
     "hub_operating_hours": null,
     "recipient_verification": null,
     "express_sla": null,
