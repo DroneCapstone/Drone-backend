@@ -985,3 +985,81 @@ async def get_post_analyze_bundle_candidates(
         "fittable_candidates_count": sum(1 for c in eligible_candidates if c["can_fit_in_remaining_capacity"]),
         "eligible_candidates_count": sum(1 for c in eligible_candidates if c["is_eligible_to_bundle"]),
     }
+
+
+def extract_leg_battery_snapshots(mission: Any) -> dict[int, dict[str, Any]]:
+    """
+    Đọc danh sách snapshot % pin lịch sử của từng chặng bay đã hoàn thành
+    từ `mission.checkpoints_json` (type == 'leg_battery_snapshot').
+    Trả về dict mapping `sequence_no (int) -> snapshot_dict`.
+    """
+    raw_cps = getattr(mission, "checkpoints_json", None) or []
+    if not isinstance(raw_cps, list):
+        return {}
+    snapshots: dict[int, dict[str, Any]] = {}
+    for entry in raw_cps:
+        if isinstance(entry, dict) and entry.get("type") == "leg_battery_snapshot":
+            seq = entry.get("sequence_no")
+            if seq is not None:
+                try:
+                    snapshots[int(seq)] = entry
+                except (TypeError, ValueError):
+                    pass
+    return snapshots
+
+
+def upsert_leg_battery_snapshot(
+    mission: Any,
+    sequence_no: int,
+    battery_id: Optional[str],
+    end_charge_pct: Optional[float],
+    capacity_wh: Optional[float] = None,
+    start_charge_pct: Optional[float] = None,
+    energy_consumed_wh: Optional[float] = None,
+) -> None:
+    """
+    Ghi chốt (freeze) mức % pin & Wh lúc chặng bay kết thúc vào `mission.checkpoints_json`
+    để khi xem lại lịch sử chặng COMPLETED sẽ không bị nhảy theo trạng thái sạc mới của pin.
+    """
+    if mission is None or end_charge_pct is None:
+        return
+    seq_int = int(sequence_no or 1)
+    end_pct_int = max(0, min(100, int(round(float(end_charge_pct)))))
+    cap_val = round(float(capacity_wh), 2) if (capacity_wh and float(capacity_wh) > 0) else None
+    end_wh = round(cap_val * (end_pct_int / 100.0), 2) if cap_val is not None else None
+
+    existing_cps = getattr(mission, "checkpoints_json", None)
+    new_cps = [
+        cp for cp in (existing_cps if isinstance(existing_cps, list) else [])
+        if not (isinstance(cp, dict) and cp.get("type") == "leg_battery_snapshot" and int(cp.get("sequence_no") or -1) == seq_int)
+    ]
+
+    prev_snap = extract_leg_battery_snapshots(mission).get(seq_int) or {}
+    eff_start_pct = (
+        int(round(float(start_charge_pct)))
+        if start_charge_pct is not None
+        else prev_snap.get("start_charge_pct")
+    )
+    eff_consumed_pct = (
+        max(0, int(eff_start_pct) - end_pct_int)
+        if eff_start_pct is not None
+        else prev_snap.get("consumed_pct")
+    )
+    eff_consumed_wh = (
+        round(float(energy_consumed_wh), 2)
+        if energy_consumed_wh is not None
+        else prev_snap.get("energy_consumed_wh")
+    )
+
+    new_cps.append({
+        "type": "leg_battery_snapshot",
+        "sequence_no": seq_int,
+        "battery_id": str(battery_id) if battery_id else prev_snap.get("battery_id"),
+        "start_charge_pct": eff_start_pct,
+        "end_charge_pct": end_pct_int,
+        "capacity_wh": cap_val if cap_val is not None else prev_snap.get("capacity_wh"),
+        "end_energy_wh": end_wh if end_wh is not None else prev_snap.get("end_energy_wh"),
+        "consumed_pct": eff_consumed_pct,
+        "energy_consumed_wh": eff_consumed_wh,
+    })
+    mission.checkpoints_json = new_cps
