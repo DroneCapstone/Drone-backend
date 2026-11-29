@@ -106,6 +106,24 @@ async def get_mission_by_order_id(db: AsyncSession, orderId: str):
             .order_by(Mission.id.desc())
         )
         mission = result.scalars().first()
+    if not mission and clean_id:
+        # Hỗ trợ tìm Mission theo đơn gộp phụ (lưu trong checkpoints_json -> bundled_orders)
+        from app.modules.missions.bundle_service import extract_mission_bundle_info
+        cand_res = await db.execute(
+            select(Mission)
+            .where(
+                Mission.status != MissionStatus.CANCELLED,
+                cast(Mission.checkpoints_json, String).ilike(f'%"{clean_id}"%'),
+            )
+            .order_by(Mission.id.desc())
+            .limit(10)
+        )
+        clean_upper = clean_id.upper()
+        for cand_m in cand_res.scalars().all():
+            b_ids = [str(x).strip().upper() for x in (extract_mission_bundle_info(cand_m).get("bundled_order_ids") or [])]
+            if clean_upper in b_ids:
+                mission = cand_m
+                break
     if not mission:
         raise HTTPException(status_code=404, detail="Mission not found")
     return mission
@@ -825,9 +843,17 @@ async def get_confirmations(
     user: CurrentUser = Depends(allow_technician),
     db: AsyncSession = Depends(get_async_db)
 ):
-    """Lấy danh sách hàng drone đã chở tới, chờ khách tới Hub lấy."""
+    """
+    Lấy danh sách hàng drone đã chở tới Hub đích, chờ khách tới Hub lấy.
+    Hỗ trợ gộp đơn: tách mỗi đơn (đơn chính & đơn phụ) thành 1 dòng độc lập
+    và giữ hiển thị từng đơn cho đến khi khách của đúng đơn đó nhận hàng.
+    """
     import traceback
     try:
+        from types import SimpleNamespace as _SNS
+        from app.modules.missions.models import OrderStatus
+        from app.modules.missions.bundle_service import extract_mission_bundle_info, get_all_hubs_cached
+
         query = select(
             Mission.id,
             Mission.order_id,
@@ -855,43 +881,97 @@ async def get_confirmations(
             User, (Mission.customer_id == User.id) | (Mission.customer_id == User.email)
         ).where(
             Mission.arrived_at.is_not(None),
-            Order.destination_received_at.is_(None),  # ← Khách chưa tới nhận
-            Mission.status == MissionStatus.ARRIVAL_COMPLETED
+            Mission.status.in_([MissionStatus.ARRIVAL_COMPLETED, MissionStatus.MISSION_COMPLETED]),
         )
         if user.hub_id and str(user.hub_id).isdigit():
             tech_hub_id = int(user.hub_id)
             query = query.where(
                 Mission.destination_hub_id == tech_hub_id  # Chỉ hàng tới hub của technician
             )
-            
+
         result = await db.execute(query.order_by(Mission.id.desc()))
         rows = result.all()
 
-        from types import SimpleNamespace as _SNS
-        from app.modules.missions.bundle_service import extract_mission_bundle_info
-
-        items = []
+        # Gom toàn bộ order_id (cả đơn chính & đơn phụ) để batch-fetch 1 lần (tránh N+1)
+        all_order_ids: set[str] = set()
+        row_bundle_infos: list[tuple[Any, dict]] = []
         for row in rows:
             b_info = extract_mission_bundle_info(
                 _SNS(order_id=row.order_id, checkpoints_json=row.checkpoints_json)
             )
-            items.append({
-                "id": row.id,
-                "order_id": row.order_id,
-                "order_code": row.order_id,
-                "is_bundled": b_info["is_bundled"],
-                "bundled_order_ids": b_info["bundled_order_ids"],
-                "total_orders_count": b_info["order_count"],
-                "mission_code": row.mission_code,
-                "origin_hub": row.origin_hub_name,  # ← Hub gốc
-                "destination_hub": row.destination_hub_name,  # ← Hub đích
-                "drone": row.drone_name,
-                "battery": row.battery_serial,
-                "customer_name": row.customer_name,
-                "status": getattr(row.status, "value", row.status),
-                "handling_status": getattr(row.handling_status, "value", row.handling_status),
-                "order_proof_images": row.proof_images_json or [],
-            })
+            row_bundle_infos.append((row, b_info))
+            for oid in (b_info.get("bundled_order_ids") or ([row.order_id] if row.order_id else [])):
+                if oid:
+                    all_order_ids.add(str(oid))
+
+        orders_by_id: dict[str, Order] = {}
+        users_by_key: dict[str, str] = {}
+        hub_name_map = {h.id: h.name for h in await get_all_hubs_cached(db)}
+        if all_order_ids:
+            ord_res = await db.execute(select(Order).where(Order.id.in_(list(all_order_ids))))
+            cust_keys: set[str] = set()
+            for o in ord_res.scalars().all():
+                orders_by_id[str(o.id)] = o
+                if o.customer_id:
+                    cust_keys.add(str(o.customer_id))
+            if cust_keys:
+                u_res = await db.execute(
+                    select(User.id, User.email, User.full_name).where(
+                        (User.id.in_(list(cust_keys))) | (User.email.in_(list(cust_keys)))
+                    )
+                )
+                for uid, uemail, ufull in u_res.all():
+                    if uid and ufull:
+                        users_by_key[str(uid)] = ufull
+                    if uemail and ufull:
+                        users_by_key[str(uemail)] = ufull
+
+        items = []
+        for row, b_info in row_bundle_infos:
+            order_ids_for_row = b_info.get("bundled_order_ids") or ([row.order_id] if row.order_id else [])
+            for oid in order_ids_for_row:
+                oid_str = str(oid)
+                ord_obj = orders_by_id.get(oid_str)
+                # Chỉ hiển thị các đơn CHƯA được khách nhận hàng
+                if ord_obj is not None:
+                    if ord_obj.destination_received_at is not None or ord_obj.status == OrderStatus.DELIVERED_TO_CUSTOMER:
+                        continue
+                elif row.status == MissionStatus.MISSION_COMPLETED.value:
+                    continue
+
+                is_secondary = bool(row.order_id and oid_str != str(row.order_id))
+                ord_origin_name = (
+                    hub_name_map.get(ord_obj.origin_hub_id)
+                    if (ord_obj and ord_obj.origin_hub_id)
+                    else row.origin_hub_name
+                )
+                ord_customer_name = (
+                    users_by_key.get(str(ord_obj.customer_id))
+                    if (ord_obj and ord_obj.customer_id and str(ord_obj.customer_id) in users_by_key)
+                    else (ord_obj.receiver_name if (ord_obj and ord_obj.receiver_name) else row.customer_name)
+                )
+                items.append({
+                    "id": f"{row.id}__{oid_str}" if is_secondary else row.id,
+                    "order_id": oid_str,
+                    "order_code": oid_str,
+                    "is_bundled": b_info["is_bundled"],
+                    "is_secondary_bundled_order": is_secondary,
+                    "primary_order_id": row.order_id,
+                    "bundled_order_ids": b_info["bundled_order_ids"],
+                    "total_orders_count": b_info["order_count"],
+                    "mission_code": row.mission_code,
+                    "origin_hub": ord_origin_name,
+                    "destination_hub": row.destination_hub_name,
+                    "drone": row.drone_name,
+                    "battery": row.battery_serial,
+                    "customer_name": ord_customer_name,
+                    "receiver_name": ord_obj.receiver_name if ord_obj else None,
+                    "receiver_phone": ord_obj.receiver_phone if ord_obj else None,
+                    "payload_kg": float(ord_obj.payload_kg) if (ord_obj and ord_obj.payload_kg is not None) else None,
+                    "status": getattr(row.status, "value", row.status),
+                    "handling_status": getattr(row.handling_status, "value", row.handling_status),
+                    "order_proof_images": (ord_obj.proof_images_json if ord_obj else row.proof_images_json) or [],
+                })
         return items
     except Exception as e:
         from fastapi.responses import JSONResponse
@@ -905,11 +985,16 @@ async def confirm_pickup(
     user: CurrentUser = Depends(allow_technician),
     db: AsyncSession = Depends(get_async_db)
 ):
-    """Xác nhận khách đã tới lấy hàng thành công."""
+    """
+    Xác nhận khách đã tới lấy hàng thành công (hỗ trợ nhận độc lập từng đơn trong chuyến gộp đơn).
+    Chỉ chuyển mission sang MISSION_COMPLETED khi TẤT CẢ các đơn trong mission đã được khách nhận.
+    """
     from app.modules.missions.models import Order as OrderModel, OrderStatus
-    
-    mission = await get_mission_by_order_id(db, orderId)
-    
+    from app.modules.missions.bundle_service import extract_mission_bundle_info
+
+    clean_req_id = (orderId or "").strip()
+    mission = await get_mission_by_order_id(db, clean_req_id)
+
     if mission.status == MissionStatus.INCIDENT_RETURN:
         raise HTTPException(
             status_code=400,
@@ -918,85 +1003,92 @@ async def confirm_pickup(
 
     if mission.arrived_at is None:
         raise HTTPException(status_code=400, detail="Mission has not arrived yet")
-        
-    if mission.status == MissionStatus.MISSION_COMPLETED:
-        raise HTTPException(status_code=400, detail="Pickup already confirmed")
-        
-    now = get_vn_naive_datetime()
-    mission.status = MissionStatus.MISSION_COMPLETED
-    mission.handling_status = None
-    
-    # Update order status and timestamp when customer picks up (kèm đồng bộ đơn gộp phụ nếu có)
-    from app.modules.missions.bundle_service import extract_mission_bundle_info
-    _pickup_bundle_info = extract_mission_bundle_info(mission)
-    _pickup_sec_ids = _pickup_bundle_info.get("secondary_order_ids") or []
-    if mission.order_id:
-        order = await db.get(OrderModel, mission.order_id)
-        if order:
-            order.status = OrderStatus.DELIVERED_TO_CUSTOMER
-            order.destination_received_at = now
-            order.destination_received_by = user.id
-            order.updated_at = now
-            if _pickup_sec_ids:
-                _sec_pickup_orders = (
-                    await db.execute(select(OrderModel).where(OrderModel.id.in_(_pickup_sec_ids)))
-                ).scalars().all()
-                for _spo in _sec_pickup_orders:
-                    _spo.status = OrderStatus.DELIVERED_TO_CUSTOMER
-                    _spo.destination_received_at = now
-                    _spo.destination_received_by = user.id
-                    _spo.updated_at = now
 
-            # ── Mục 8: Log hình ảnh minh chứng CUSTOMER_PICKUP_CONFIRMED ────────
-            if body and body.proof_image_url:
-                proof_entry = build_order_proof_image_entry(
-                    stage="CUSTOMER_PICKUP_CONFIRMED",
-                    checklist=body.checklist,
-                    proof_image_url=body.proof_image_url,
-                    hub_id=mission.destination_hub_id,
-                    mission_id=mission.id,
-                    drone_id=mission.drone_id,
-                    note=body.note,
-                    technician_id=str(user.id),
-                    recorded_at=now,
-                )
-                
-                # Thêm vào mảng proof_images_json của order (và toàn bộ đơn gộp phụ nếu có)
-                order.proof_images_json = list(order.proof_images_json or []) + [proof_entry]
-                if _pickup_sec_ids:
-                    for _spo in _sec_pickup_orders:
-                        _spo.proof_images_json = list(_spo.proof_images_json or []) + [proof_entry]
-                
-                # Ghi log vào activity_logs
-                try:
-                    from app.modules.system.models import ActivityLog
-                    db.add(ActivityLog(
-                        user_id=str(user.id),
-                        user_email=user.email,
-                        role=user.role.value if user.role else None,
-                        action="RECORD_PROOF_IMAGE",
-                        resource_type="order",
-                        resource_id=order.id,
-                        description=f"Recorded proof image at CUSTOMER_PICKUP_CONFIRMED stage for mission {mission.id}",
-                        status="success",
-                        details_json={
-                            "stage": "CUSTOMER_PICKUP_CONFIRMED",
-                            "mission_id": mission.id,
-                            "hub_id": mission.destination_hub_id,
-                            "has_image": bool(body.proof_image_url),
-                            "checklist_items": len(body.checklist) if body.checklist else 0,
-                        },
-                        created_at=now,
-                    ))
-                except Exception as e:
-                    print(f"[ACTIVITY LOG ERROR] Failed to log proof image for confirm-pickup: {e}")
-    
-    # Thông báo hoàn tất: Customer (đơn đã được người nhận lấy) + Operator
+    _pickup_bundle_info = extract_mission_bundle_info(mission)
+    all_bundle_ids = _pickup_bundle_info.get("bundled_order_ids") or ([mission.order_id] if mission.order_id else [])
+
+    # Xác định đúng đơn hàng đang được xác nhận (đơn chính hoặc đơn gộp phụ)
+    target_order_id = mission.order_id
+    for bid in all_bundle_ids:
+        if str(bid).strip().upper() == clean_req_id.upper():
+            target_order_id = str(bid).strip()
+            break
+
+    target_order = await db.get(OrderModel, target_order_id) if target_order_id else None
+    if target_order:
+        if target_order.destination_received_at is not None or target_order.status == OrderStatus.DELIVERED_TO_CUSTOMER:
+            raise HTTPException(status_code=400, detail=f"Pickup already confirmed for order {target_order.id}")
+    elif mission.status == MissionStatus.MISSION_COMPLETED:
+        raise HTTPException(status_code=400, detail="Pickup already confirmed")
+
+    now = get_vn_naive_datetime()
+    if target_order:
+        target_order.status = OrderStatus.DELIVERED_TO_CUSTOMER
+        target_order.destination_received_at = now
+        target_order.destination_received_by = user.id
+        target_order.updated_at = now
+
+        # ── Mục 8: Log hình ảnh minh chứng CUSTOMER_PICKUP_CONFIRMED cho đúng đơn này ────────
+        if body and body.proof_image_url:
+            proof_entry = build_order_proof_image_entry(
+                stage="CUSTOMER_PICKUP_CONFIRMED",
+                checklist=body.checklist,
+                proof_image_url=body.proof_image_url,
+                hub_id=mission.destination_hub_id,
+                mission_id=mission.id,
+                drone_id=mission.drone_id,
+                note=body.note,
+                technician_id=str(user.id),
+                recorded_at=now,
+            )
+            target_order.proof_images_json = list(target_order.proof_images_json or []) + [proof_entry]
+
+            try:
+                from app.modules.system.models import ActivityLog
+                db.add(ActivityLog(
+                    user_id=str(user.id),
+                    user_email=user.email,
+                    role=user.role.value if user.role else None,
+                    action="RECORD_PROOF_IMAGE",
+                    resource_type="order",
+                    resource_id=target_order.id,
+                    description=f"Recorded proof image at CUSTOMER_PICKUP_CONFIRMED stage for order {target_order.id} (mission {mission.id})",
+                    status="success",
+                    details_json={
+                        "stage": "CUSTOMER_PICKUP_CONFIRMED",
+                        "mission_id": mission.id,
+                        "order_id": target_order.id,
+                        "hub_id": mission.destination_hub_id,
+                        "has_image": bool(body.proof_image_url),
+                        "checklist_items": len(body.checklist) if body.checklist else 0,
+                    },
+                    created_at=now,
+                ))
+            except Exception as e:
+                print(f"[ACTIVITY LOG ERROR] Failed to log proof image for confirm-pickup: {e}")
+
+    # Kiểm tra tất cả các đơn trong mission đã được nhận hết chưa
+    other_ids = [str(bid) for bid in all_bundle_ids if str(bid) != str(target_order_id)]
+    all_picked_up = True
+    if other_ids:
+        other_orders = (
+            await db.execute(select(OrderModel).where(OrderModel.id.in_(other_ids)))
+        ).scalars().all()
+        for oo in other_orders:
+            if oo.destination_received_at is None and oo.status != OrderStatus.DELIVERED_TO_CUSTOMER:
+                all_picked_up = False
+                break
+
+    if all_picked_up:
+        mission.status = MissionStatus.MISSION_COMPLETED
+        mission.handling_status = None
+
+    # Thông báo hoàn tất cho Customer của đúng đơn vừa nhận + Operator
     try:
         from app.modules.system.notifications.service import notify_customer_pickup
         await notify_customer_pickup(
-            db, order=order if mission.order_id else None, mission=mission,
-            customer_message=f"Your order #{mission.order_id} has been picked up by the recipient. Thank you for using DroneOptAI! You can now rate your delivery.",
+            db, order=target_order, mission=mission,
+            customer_message=f"Your order #{target_order_id} has been picked up by the recipient. Thank you for using DroneOptAI! You can now rate your delivery.",
             exclude_user_ids=[str(user.id)],
         )
     except Exception as e:
@@ -1007,7 +1099,8 @@ async def confirm_pickup(
     return {
         "message": "Pickup confirmed successfully",
         "mission_id": mission.id,
-        "order_id": mission.order_id,
+        "order_id": target_order_id,
+        "all_bundled_orders_picked_up": all_picked_up,
         "status": mission.status.value if hasattr(mission.status, "value") else str(mission.status),
         "mission": mission,
     }
