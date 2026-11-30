@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
 from typing import Optional, Union, Any
 from dataclasses import dataclass
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import datetime, timezone
 import re
 import time
@@ -176,6 +176,11 @@ class DroneAdminSummaryResponse(BaseModel):
 
 class DroneAdminStateUpdate(BaseModel):
     admin_state: str  # ACTIVE or INACTIVE
+
+
+class DroneBatteryLevelUpdate(BaseModel):
+    battery_level_pct: int = Field(..., ge=0, le=100, description="Mức pin mới (0-100%)")
+    reason: Optional[str] = Field(default=None, max_length=255, description="Lý do điều chỉnh (ghi vào nhật ký)")
 
 
 class DroneOverviewMaintenanceStatus(BaseModel):
@@ -518,6 +523,85 @@ async def update_drone_admin_state(
         "drone_id": drone.id,
         "admin_state": target,
         "status": drone.status.value if hasattr(drone.status, "value") else str(drone.status),
+    }
+
+
+@router.patch("/drones/{drone_id}/battery-level", summary="Admin chỉnh % pin của Drone (vd 100 -> 87)")
+async def update_drone_battery_level(
+    drone_id: str,
+    body: DroneBatteryLevelUpdate,
+    user: CurrentUser = Depends(allow_admin),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """
+    Admin đặt lại % pin của Drone (0-100). Mức pin của drone chính là mức sạc của viên pin đang lắp trên nó,
+    nên endpoint cập nhật ĐỒNG THỜI `drones.battery_level_pct` và `batteries.charge_level_pct` của pin đang lắp.
+
+    - Chặn khi Drone đang bay (IN_FLIGHT): simulator ghi đè mức pin theo từng điểm telemetry.
+    - Chặn khi Drone chưa lắp pin nào.
+    - Ghi ActivityLog (DRONE_BATTERY_ADJUSTED) với giá trị cũ/mới, người chỉnh và lý do.
+    """
+    from app.modules.system.models import ActivityLog
+    from app.core.timezone import get_vn_datetime
+
+    drone = await db.get(Drone, str(drone_id))
+    if not drone:
+        raise HTTPException(status_code=404, detail="Drone not found")
+    if drone.status == DroneStatus.IN_FLIGHT:
+        raise HTTPException(status_code=400, detail="Cannot change battery level while the drone is in flight.")
+
+    battery = (await db.execute(
+        select(Battery).where(Battery.drone_id == drone.id).order_by(Battery.update_at.desc().nullslast()).limit(1)
+    )).scalars().first()
+    if battery is None:
+        raise HTTPException(status_code=400, detail="This drone has no battery installed, so its level cannot be set.")
+
+    new_pct = int(body.battery_level_pct)
+    old_drone_pct = drone.battery_level_pct
+    old_battery_pct = battery.charge_level_pct
+
+    now = get_vn_datetime()
+    drone.battery_level_pct = new_pct
+    battery.charge_level_pct = new_pct
+    battery.update_at = now
+    # Pin chỉ tính là "đầy" khi 100%: nếu hạ xuống dưới 100 thì giữ nguyên last_charged_at (lần sạc đầy gần nhất)
+
+    reason = (body.reason or "").strip() or None
+    db.add(ActivityLog(
+        user_id=str(user.id),
+        user_email=user.email,
+        role=user.role.value if user.role else None,
+        action="DRONE_BATTERY_ADJUSTED",
+        resource_type="drone",
+        resource_id=drone.id,
+        description=(
+            f"Admin adjusted battery of drone {drone.id} from {old_drone_pct}% to {new_pct}%"
+            + (f" (reason: {reason})" if reason else "")
+        ),
+        status="success",
+        details_json={
+            "stage": "DRONE_BATTERY_ADJUSTED",
+            "drone_id": drone.id,
+            "battery_id": battery.id,
+            "old_drone_battery_pct": old_drone_pct,
+            "old_battery_charge_pct": old_battery_pct,
+            "new_battery_pct": new_pct,
+            "reason": reason,
+            "adjusted_by": str(user.id),
+        },
+        created_at=now,
+    ))
+    await db.commit()
+
+    _invalidate_fleet_admin_caches()
+    from app.modules.missions.bundle_service import invalidate_route_analysis_cache as _inv_route
+    _inv_route()
+    return {
+        "message": f"Drone {drone.id} battery set to {new_pct}%",
+        "drone_id": drone.id,
+        "battery_id": battery.id,
+        "old_battery_level_pct": old_drone_pct,
+        "battery_level_pct": new_pct,
     }
 
 
