@@ -111,7 +111,7 @@ def format_ui_code(code: Optional[str], default_prefix: str = "HCM-01") -> str:
 class DroneCreate(BaseModel):
     name: Optional[str] = None
     model: str
-    serial_number: str
+    serial_number: Optional[str] = None
     payload_capacity_kg: float
     max_speed: float
     status: DroneStatus = DroneStatus.AVAILABLE
@@ -278,8 +278,8 @@ class AdminFlightHistoryResponse(BaseModel):
 
 class BatteryCreate(BaseModel):
     quantity: int = 1
-    serial_number: Optional[str] = None        # Bắt buộc nhập tay khi quantity = 1
-    serial_numbers: Optional[list[str]] = None # Bắt buộc nhập tay khi quantity > 1 (len == quantity)
+    serial_number: Optional[str] = None        # Tùy chọn (tự sinh nếu bỏ trống)
+    serial_numbers: Optional[list[str]] = None # Tùy chọn khi nhập theo lô (tự sinh cho các viên còn thiếu)
     battery_model: Optional[str] = None        # tên model (TB48D / Aurelia UltraPower / DJI DB2000...)
     capacity_wh: Optional[float] = None        # tự điền từ catalog nếu không truyền
     unit_cost_override: Optional[float] = None
@@ -303,7 +303,7 @@ class BatteryUpdate(BaseModel):
 
 class BatteryResponse(BaseModel):
     id: str
-    serial_number: str
+    serial_number: Optional[str] = None
     capacity_wh: float
     status: batteries_status
     drone_id: Optional[Union[str, int]] = None
@@ -1365,21 +1365,18 @@ async def create_drone(
     from app.shared.fleet_naming import generate_drone_name
     from app.modules.system.service import log_activity
 
-    serial_str = (body.serial_number or "").strip()
-    if not serial_str:
-        raise HTTPException(
-            status_code=400,
-            detail="Admin must manually enter a serial_number for the drone (cannot be empty)."
-        )
-
-    # Kiểm tra serial_number đã tồn tại chưa
-    existing_sn = await db.execute(select(Drone).where(Drone.serial_number == serial_str))
-    if existing_sn.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail=f"Serial number '{serial_str}' already exists in the system.")
-
     drone_id = await generate_sequential_id(
         db, Drone, "DRN", model_name=body.model, payload_capacity_kg=body.payload_capacity_kg
     )
+
+    serial_str = (body.serial_number or "").strip()
+    if serial_str:
+        # Kiểm tra serial_number đã tồn tại chưa nếu Admin có nhập
+        existing_sn = await db.execute(select(Drone).where(Drone.serial_number == serial_str))
+        if existing_sn.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail=f"Serial number '{serial_str}' already exists in the system.")
+    else:
+        serial_str = f"SN-{drone_id}"
 
     drone_name = (body.name or "").strip()
     if not drone_name:
@@ -1885,24 +1882,21 @@ async def create_battery(
 
     # ── Trường hợp 1: Nhập đơn chiếc (quantity = 1) ──
     if qty == 1:
-        serial_str = (body.serial_number or "").strip()
-        if not serial_str and body.serial_numbers and len(body.serial_numbers) == 1:
-            serial_str = body.serial_numbers[0].strip()
-        if not serial_str:
-            raise HTTPException(
-                status_code=400,
-                detail="Admin must manually enter a serial_number for the battery (cannot be empty)."
-            )
-
-        existing = await db.execute(
-            select(Battery).where(Battery.serial_number == serial_str)
-        )
-        if existing.scalar_one_or_none():
-            raise HTTPException(status_code=400, detail=f"Serial number '{serial_str}' already exists in the system.")
-
         battery_id = await generate_sequential_id(
             db, Battery, "BAT", model_name=body.battery_model
         )
+        serial_str = (body.serial_number or "").strip()
+        if not serial_str and body.serial_numbers and len(body.serial_numbers) == 1:
+            serial_str = (body.serial_numbers[0] or "").strip()
+        if serial_str:
+            existing = await db.execute(
+                select(Battery).where(Battery.serial_number == serial_str)
+            )
+            if existing.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail=f"Serial number '{serial_str}' already exists in the system.")
+        else:
+            serial_str = f"SN-{battery_id}"
+
         total_cost = body.acquisition_cost if (body.acquisition_cost and body.acquisition_cost > 0) else unit_cost
 
         battery = Battery(
@@ -1952,33 +1946,35 @@ async def create_battery(
 
     # ── Trường hợp 2: Nhập theo lô (quantity > 1) ──
     else:
-        serials = [s.strip() for s in (body.serial_numbers or []) if s.strip()]
-        if len(serials) != qty:
+        provided_serials = [s.strip() for s in (body.serial_numbers or []) if s and s.strip()]
+        if len(provided_serials) > qty:
             raise HTTPException(
                 status_code=400,
-                detail=f"Batch import of {qty} batteries requires Admin to enter exactly {qty} serial_numbers (received {len(serials)})."
+                detail=f"Provided {len(provided_serials)} serial_numbers for batch of {qty} batteries."
             )
 
-        if len(set(serials)) != len(serials):
+        if len(set(provided_serials)) != len(provided_serials):
             raise HTTPException(
                 status_code=400,
                 detail="Duplicate serial_numbers found within the same import batch."
             )
 
-        existing_res = await db.execute(
-            select(Battery.serial_number).where(Battery.serial_number.in_(serials))
-        )
-        dup_serials = existing_res.scalars().all()
-        if dup_serials:
-            raise HTTPException(
-                status_code=400,
-                detail=f"The following serial numbers already exist in the system: {', '.join(dup_serials)}"
+        if provided_serials:
+            existing_res = await db.execute(
+                select(Battery.serial_number).where(Battery.serial_number.in_(provided_serials))
             )
+            dup_serials = existing_res.scalars().all()
+            if dup_serials:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"The following serial numbers already exist in the system: {', '.join(dup_serials)}"
+                )
 
         total_cost = body.acquisition_cost if (body.acquisition_cost and body.acquisition_cost > 0) else (unit_cost * qty)
         now_dt = datetime.now(_tz.utc)
         created_batteries = []
         battery_ids = []
+        serials = []
 
         # Sinh mã {ModelCode}-BATXXXX 1 lần rồi tăng tuần tự trong RAM thay vì N câu SELECT MAX
         first_bid = await generate_sequential_id(
@@ -1992,13 +1988,15 @@ async def create_battery(
         else:
             prefix, base_num, pad_len = "GEN-BAT", None, 4
 
-        for idx, sn in enumerate(serials):
+        for idx in range(qty):
             if base_num is not None:
                 b_id = f"{prefix}{(base_num + idx):0{pad_len}d}"
             else:
                 b_id = await generate_sequential_id(
                     db, Battery, "BAT", model_name=body.battery_model
                 )
+            sn = provided_serials[idx] if idx < len(provided_serials) else f"SN-{b_id}"
+            serials.append(sn)
             b_obj = Battery(
                 id=b_id,
                 serial_number=sn,
