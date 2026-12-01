@@ -1940,27 +1940,33 @@ def _populate_route_presentation_fields(
         "ENG": "ECO",
         "FAST": "FAST",
         "DETOUR": "DETOUR",
-        "SAFE": "SAFE",
-        "DISPATCH": "DISPATCH",
+        "SAFE": "DETOUR",
+        "DISPATCH": "DETOUR",
     }
 
     for idx, s in enumerate(routes_schemas):
         d = raw_data_list[idx] if idx < len(raw_data_list) else {}
         k = d.get("_route_key") or s.routeId.rsplit("-", 1)[-1]
+        subtype = d.get("_route_subtype") or ""
         delivery_legs = [lg for lg in s.legs_detail if not lg.is_dispatch]
         is_multi_leg = len(delivery_legs) > 1
         spd_kmh = int(round(float(s.flight_speed_mps or 10.0) * 3.6))
         alt_m = int(round(float(s.flight_altitude_m or 45.0)))
 
         strategy_code = strategy_map.get(k, k)
-        title_map = {
-            "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
-            "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
-            "DETOUR": "Alternate Corridor Relay" if is_multi_leg else "Alternate Direct Route",
-            "SAFE": "Safe Low-Speed Relay" if is_multi_leg else "Safe Low-Speed Fallback",
-            "DISPATCH": "Cross-Hub Drone Dispatch",
-        }
-        display_title = title_map.get(k, s.speed_profile_label or s.routeId)
+        if strategy_code == "DETOUR":
+            if d.get("override_cross_hub") or subtype == "dispatch":
+                display_title = "Alternate Detour (Cross-Hub)"
+            elif is_multi_leg:
+                display_title = "Alternate Corridor Relay"
+            else:
+                display_title = "Alternate Detour Route"
+        else:
+            title_map = {
+                "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
+                "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
+            }
+            display_title = title_map.get(k, s.speed_profile_label or s.routeId)
 
         if k == "DISPATCH" or d.get("override_cross_hub"):
             corridor_type = "CROSS_HUB_DISPATCH"
@@ -3188,7 +3194,7 @@ async def compute_mission_routes_internal(
             altitude_m=40.0,
             profile_name="Safe Low-Speed Relay",
         )
-        raw_routes.append({"key": "SAFE", "type": "safe", "data": safe_relay_data})
+        raw_routes.append({"key": "DETOUR", "type": "safe", "data": safe_relay_data})
     else:
         # Không có trạm trung gian nào nằm giữa đường bay (các trạm khác đều xa hơn Hub đích)
         # -> Tuyệt đối không vẽ đường vòng vô lý! Thay bằng Trường hợp 2: Điều phối Drone từ trạm lân cận gần nhất
@@ -3331,7 +3337,7 @@ async def compute_mission_routes_internal(
                     "override_compat_models": sb_compat,
                     "override_home_hub": sb_hub,
                 }
-                raw_routes.append({"key": "DISPATCH", "type": "dispatch", "data": disp_opt_data})
+                raw_routes.append({"key": "DETOUR", "type": "dispatch", "data": disp_opt_data})
                 standby_route_added = True
 
         if not standby_route_added:
@@ -3387,7 +3393,7 @@ async def compute_mission_routes_internal(
                 "route_string": safe_str,
                 "no_relay_note": "No intermediate hub lies along the flight path (avoids detouring farther than the destination hub)",
             }
-            raw_routes.append({"key": "SAFE", "type": "safe", "data": r_safe})
+            raw_routes.append({"key": "DETOUR", "type": "safe", "data": r_safe})
 
     # Bộ kiểm tra chữ ký tuyến (Route Signature Guard): bảo đảm không bao giờ trả về 2 tuyến giống hệt nhau
     def _route_sig(entry: dict) -> tuple:
@@ -3698,6 +3704,7 @@ async def compute_mission_routes_internal(
             ai_explanation=d.get("ai_explanation"),
         )
         d["_route_key"] = k
+        d["_route_subtype"] = entry.get("type", "")
         routes_schemas.append(schema)
         raw_data_list.append(d)
 
@@ -3797,7 +3804,25 @@ async def compute_mission_routes_internal(
                 s.recommended = True
                 s.is_selectable = True
                 s.unselectable_reason = None
-                if "DETOUR" in s.routeId:
+                if "DETOUR" in s.routeId and (d.get("_route_subtype") == "dispatch" or d.get("override_cross_hub")):
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {weather_avoided_note}"
+                        f"Dispatch Drone from nearby hub {s.drone_home_hub_name} to {origin_hub.name} for pickup and deliver to {dest_hub.name} "
+                        f"(total {s.predictedEnergyWh:.1f} Wh, reserve {s.remainingBatteryPct}%). {s_bat_note}{weather_note}"
+                    ).strip()
+                elif "DETOUR" in s.routeId and d.get("_route_subtype") == "safe":
+                    intro = (
+                        weather_avoided_note
+                        if weather_avoided_note
+                        else "Primary routes (Energy Saver / Express Fast) cannot meet safety thresholds. "
+                    )
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
+                        f"Safe low-speed flight ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m) maximizes battery reserve "
+                        f"and flight stability (total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
+                        f"{s_bat_note}{swap_summary}{weather_note}"
+                    ).strip()
+                elif "DETOUR" in s.routeId:
                     relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
                     intro = (
                         weather_avoided_note
@@ -3808,24 +3833,6 @@ async def compute_mission_routes_internal(
                         f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
                         f"Contingency relay route via battery swap hub(s) {relays_str} ensures safe energy reserves to complete the mission "
                         f"(total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
-                        f"{s_bat_note}{swap_summary}{weather_note}"
-                    ).strip()
-                elif "DISPATCH" in s.routeId:
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {weather_avoided_note}"
-                        f"Dispatch Drone from nearby hub {s.drone_home_hub_name} to {origin_hub.name} for pickup and deliver to {dest_hub.name} "
-                        f"(total {s.predictedEnergyWh:.1f} Wh, reserve {s.remainingBatteryPct}%). {s_bat_note}{weather_note}"
-                    ).strip()
-                elif "SAFE" in s.routeId:
-                    intro = (
-                        weather_avoided_note
-                        if weather_avoided_note
-                        else "Primary routes (Energy Saver / Express Fast) cannot meet safety thresholds. "
-                    )
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
-                        f"Safe low-speed flight ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m) maximizes battery reserve "
-                        f"and flight stability (total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
                         f"{s_bat_note}{swap_summary}{weather_note}"
                     ).strip()
                 elif "FAST" in s.routeId:
@@ -3853,24 +3860,13 @@ async def compute_mission_routes_internal(
                 s.recommended = False
                 s.is_selectable = True
                 s.unselectable_reason = None
-                if "DETOUR" in s.routeId:
-                    relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
-                    diff_d = round(s.distanceKm - eng_ref_route.distanceKm, 2)
-                    diff_e = round(s.predictedEnergyWh - eng_ref_route.predictedEnergyWh, 1)
-                    diff_e_sign = "+" if diff_e >= 0 else ""
+                if "DETOUR" in s.routeId and (d.get("_route_subtype") == "dispatch" or d.get("override_cross_hub")):
                     s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Corridor Relay route: Stop at {relays_str} for battery swap. "
-                        f"Reserved as an alternate corridor to bypass primary battery deficits or bad weather "
-                        f"({'+' if diff_d >= 0 else ''}{diff_d:.2f} km, {diff_e_sign}{diff_e:.1f} Wh vs Energy Saver; "
-                        f"Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{swap_summary}{weather_note}"
-                    ).strip()
-                elif "DISPATCH" in s.routeId:
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}Case 2 — Cross-Hub Drone Dispatch: No intermediate hub lies along the route (avoids longer detours past destination). "
+                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Detour (Cross-Hub Dispatch): No intermediate hub lies along the route (avoids longer detours past destination). "
                         f"This option dispatches Drone {s.suggestedDroneId} from {s.drone_home_hub_name} to {origin_hub.name} for pickup and delivers to {dest_hub.name} "
                         f"(Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{weather_note}"
                     ).strip()
-                elif "SAFE" in s.routeId:
+                elif "DETOUR" in s.routeId and d.get("_route_subtype") == "safe":
                     if is_multi_leg:
                         s.reason = (
                             f"{opt_disp_prefix}{bad_weather_prefix}Safe Low-Speed Relay route ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m): "
@@ -3885,6 +3881,17 @@ async def compute_mission_routes_internal(
                             f"Direct flight at {spd_mps:.0f} m/s ({spd_kmh} km/h • Altitude {alt_m}m) to maximize safety reserve margin "
                             f"(Distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh, duration {s.predictedDurationMin} min). {s_bat_note}{weather_note}"
                         ).strip()
+                elif "DETOUR" in s.routeId:
+                    relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
+                    diff_d = round(s.distanceKm - eng_ref_route.distanceKm, 2)
+                    diff_e = round(s.predictedEnergyWh - eng_ref_route.predictedEnergyWh, 1)
+                    diff_e_sign = "+" if diff_e >= 0 else ""
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Corridor Relay route: Stop at {relays_str} for battery swap. "
+                        f"Reserved as an alternate corridor to bypass primary battery deficits or bad weather "
+                        f"({'+' if diff_d >= 0 else ''}{diff_d:.2f} km, {diff_e_sign}{diff_e:.1f} Wh vs Energy Saver; "
+                        f"Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{swap_summary}{weather_note}"
+                    ).strip()
                 elif "ENG" in s.routeId:
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}{flight_mode_phrase} Energy Saver route ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m): "
