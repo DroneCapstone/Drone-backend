@@ -119,6 +119,10 @@ class FeatureContributionSchema(BaseModel):
     value: str
     shap_contribution_wh: float
     impact: str
+    operator_label: Optional[str] = None
+    share_pct: Optional[float] = None
+    battery_pct_impact: Optional[float] = None
+    operator_explanation: Optional[str] = None
 
 
 class LegBreakdownSchema(BaseModel):
@@ -139,6 +143,8 @@ class AIExplanationSchema(BaseModel):
     feature_contributions: list[FeatureContributionSchema] = []
     legs_breakdown: list[LegBreakdownSchema] = []
     summary: str
+    operator_summary: Optional[str] = None
+    method_attribution: Optional[Dict[str, Any]] = None
 
 
 class RouteBusinessRuleCheck(BaseModel):
@@ -226,6 +232,7 @@ class RouteOptionSchema(BaseModel):
     weather_summary: Optional[str] = None
     shap_values: Optional[Dict[str, float]] = None
     ai_explanation: Optional[Union[AIExplanationSchema, Dict[str, Any]]] = None
+    method_attribution: Optional[Dict[str, Any]] = None
     # Trường chuẩn hóa cho FE hiển thị tách bạch các phương án tuyến bay
     strategy_code: Optional[str] = None
     display_title: Optional[str] = None
@@ -346,6 +353,12 @@ class TelemetryDataResponse(TelemetryDataCreate):
     is_diverted: bool = False
     divert_hub_id: Optional[int] = None
     divert_hub_name: Optional[str] = None
+    # ── Alias chuẩn hóa cho FE Live Tracking & Incident ───────
+    health: Optional[str] = "Normal"  # Normal | Attention | Critical
+    anomaly: Optional[str] = None
+    incident_reason: Optional[str] = None
+    incident_id: Optional[int] = None
+    battery_pct: Optional[int] = None
 
     class Config:
         from_attributes = True
@@ -410,6 +423,12 @@ class LiveTrackingDrone(BaseModel):
     is_diverted: bool = False
     divert_hub_id: Optional[int] = None
     divert_hub_name: Optional[str] = None
+    # ── Alias chuẩn hóa cho FE Live Tracking & Incident ───────
+    health: Optional[str] = "Normal"  # Normal | Attention | Critical
+    anomaly: Optional[str] = None
+    incident_reason: Optional[str] = None
+    incident_id: Optional[int] = None
+    battery_pct: Optional[int] = None
 
 
 class LiveTrackingResponse(BaseModel):
@@ -632,6 +651,9 @@ class ShapFeatureAttribution(BaseModel):
     shap_contribution: float
     direction: str  # "positive" | "negative" | "neutral"
     impact: str
+    operator_label: Optional[str] = None
+    share_pct: Optional[float] = None
+    operator_explanation: Optional[str] = None
 
 
 class DecisionShapExplanation(BaseModel):
@@ -643,6 +665,7 @@ class DecisionShapExplanation(BaseModel):
     shap_values: Dict[str, float]
     feature_contributions: list[ShapFeatureAttribution]
     why_selected: str
+    operator_summary: Optional[str] = None
     counterfactuals: list[Dict[str, Any]] = []
 
 

@@ -70,12 +70,18 @@ async def run_hourly_cronjobs():
     while True:
         await run_with_retry(run_maintenance_alerts_logic,   "maintenance_alerts")
         await run_with_retry(run_battery_overdue_alerts_logic, "battery_overdue_alerts")
-        await run_with_retry(run_battery_charging_simulation,  "battery_charging_sim")
         await run_with_retry(run_pickup_reminder_watcher,      "pickup_reminder")
         await run_with_retry(run_critical_order_notifier,      "critical_order_notifier")
         await run_with_retry(run_preventive_maintenance_scheduler, "preventive_maintenance")
         await run_with_retry(run_drone_daily_stats, "drone_daily_stats")
         await asyncio.sleep(3600)
+
+
+async def run_battery_charging_cronjob():
+    """Chạy giả lập trạm sạc CC-CV mỗi 300s (5 phút), chờ 300s lúc khởi động để giữ nguyên trạng thái pin thấp vừa seed lúc mở màn hình demo."""
+    while True:
+        await asyncio.sleep(300)
+        await run_with_retry(run_battery_charging_simulation, "battery_charging_sim")
 
 async def run_quarter_cronjobs():
     """Vòng lặp chạy ngầm mỗi 15 phút (900s).
@@ -218,6 +224,7 @@ async def lifespan(app: FastAPI):
     # [PERF NOTE] Hệ thống dùng in-memory cache (Hubs, Compat, Route, Weather) cho FastAPI 1 worker;
     # không bật nhiều workers (--workers > 1) trừ khi chuyển cache sang Redis.
     task_hourly = asyncio.create_task(run_hourly_cronjobs())
+    task_battery_charge = asyncio.create_task(run_battery_charging_cronjob())
     task_quarter = asyncio.create_task(run_quarter_cronjobs())
     task_realtime = asyncio.create_task(run_realtime_cronjobs())
     task_warmup = asyncio.create_task(_warmup_caches_background())
@@ -226,6 +233,7 @@ async def lifespan(app: FastAPI):
     
     # Hủy cronjob khi tắt server
     task_hourly.cancel()
+    task_battery_charge.cancel()
     task_quarter.cancel()
     task_realtime.cancel()
     task_warmup.cancel()
