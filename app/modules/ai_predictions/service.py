@@ -171,6 +171,9 @@ def predict_flight_energy(
     headwind_comp = math.cos(math.radians(rel_angle)) * wind_spd
     rain_drag = (precip * 0.25 * dist_km) if precip > 0.2 else 0.0
     shap_wind = round(headwind_comp * 0.12 * dist_km + rain_drag, 2)
+    # Tác động nhiệt độ môi trường lên hiệu suất pin LiPo & mật độ không khí (baseline 25°C)
+    shap_temp = round((temp - 25.0) * 0.12 * dist_km, 2)
+    realtime_weather_applied = bool(weather_override and isinstance(weather_override, dict))
 
     raw_model_energy = None
     if model_pipeline is not None:
@@ -183,16 +186,17 @@ def predict_flight_energy(
 
     if raw_model_energy is not None and not math.isnan(raw_model_energy) and raw_model_energy > 0:
         # Hòa trộn ML baseline với SHAP physics corrections
-        energy_wh = round(max(raw_model_energy + shap_speed + shap_alt, base_eco_energy + shap_speed + shap_alt + shap_wind), 2)
+        energy_wh = round(max(raw_model_energy + shap_speed + shap_alt, base_eco_energy + shap_speed + shap_alt + shap_wind + shap_temp), 2)
     else:
-        energy_wh = round(base_eco_energy + shap_speed + shap_alt + shap_wind, 2)
+        energy_wh = round(base_eco_energy + shap_speed + shap_alt + shap_wind + shap_temp, 2)
 
     shap_vals = {
         'speed': shap_speed,
         'altitude': shap_alt,
         'distance': shap_dist,
         'payload': shap_payload,
-        'relative_wind_angle': shap_wind
+        'relative_wind_angle': shap_wind,
+        'temperature_c': shap_temp,
     }
 
     # Đóng gói AI Explanation
@@ -207,49 +211,117 @@ def predict_flight_energy(
     else:
         speed_impact_desc = "Eco cruise speed (10.0 m/s) optimizes energy efficiency with no excess drag penalty"
     wind_impact_desc = "Tailwind assists flight and saves battery" if shap_wind <= 0 else "Headwind increases aerodynamic drag"
+    temp_impact_desc = (
+        f"Ambient temperature {temp:.1f}°C increases thermal/battery resistance by +{shap_temp:.1f} Wh"
+        if shap_temp > 0
+        else (
+            f"Cool ambient temperature {temp:.1f}°C improves battery efficiency ({shap_temp:.1f} Wh)"
+            if shap_temp < 0
+            else f"Optimal ambient temperature ({temp:.1f}°C) with neutral thermal impact"
+        )
+    )
+
+    raw_contribs = [
+        {
+            "feature": "distance",
+            "label": "Route Distance",
+            "operator_label": "Flight Distance",
+            "value": f"{dist_km:.2f} km",
+            "shap_contribution_wh": shap_dist,
+            "impact": f"Flight distance contributes {shap_dist:.1f} Wh to baseline energy consumption",
+            "operator_explanation": f"Flying {dist_km:.2f} km uses {shap_dist:.1f} Wh as baseline travel energy.",
+        },
+        {
+            "feature": "payload",
+            "label": "Cargo Payload",
+            "operator_label": "Cargo Weight",
+            "value": f"{payload_kg:.2f} kg",
+            "shap_contribution_wh": shap_payload,
+            "impact": f"Cargo payload increases motor lift power demand by +{shap_payload:.1f} Wh",
+            "operator_explanation": f"Carrying {payload_kg:.2f} kg cargo adds +{shap_payload:.1f} Wh motor lift demand.",
+        },
+        {
+            "feature": "speed",
+            "label": "Flight Speed",
+            "operator_label": "Cruise Speed",
+            "value": f"{safe_speed:.1f} m/s ({safe_speed * 3.6:.1f} km/h)",
+            "shap_contribution_wh": shap_speed,
+            "impact": speed_impact_desc,
+            "operator_explanation": speed_impact_desc,
+        },
+        {
+            "feature": "altitude",
+            "label": "Flight Altitude",
+            "operator_label": "Cruise Altitude",
+            "value": f"{safe_alt:.0f} m",
+            "shap_contribution_wh": shap_alt,
+            "impact": f"Cruise altitude {safe_alt:.0f}m {'increases climb energy by +' + str(shap_alt) + ' Wh' if shap_alt > 0 else 'optimizes low-altitude flight'}",
+            "operator_explanation": f"Cruising at {safe_alt:.0f} m {'adds +' + str(shap_alt) + ' Wh climb load' if shap_alt > 0 else 'keeps climb energy low'}.",
+        },
+        {
+            "feature": "wind",
+            "label": "Wind Effect",
+            "operator_label": "Headwind / Tailwind",
+            "value": f"{wind_spd:.1f} m/s (angle {rel_angle:.0f}°)",
+            "shap_contribution_wh": shap_wind,
+            "impact": wind_impact_desc,
+            "operator_explanation": f"Live wind {wind_spd:.1f} m/s at {rel_angle:.0f}°: {wind_impact_desc.lower()} ({shap_wind:+.1f} Wh).",
+        },
+        {
+            "feature": "temperature_c",
+            "label": "Ambient Temperature",
+            "operator_label": "Air Temperature",
+            "value": f"{temp:.1f} °C",
+            "shap_contribution_wh": shap_temp,
+            "impact": temp_impact_desc,
+            "operator_explanation": temp_impact_desc,
+        },
+    ]
+    total_abs_shap = sum(abs(c["shap_contribution_wh"]) for c in raw_contribs) or 1.0
+    for c in raw_contribs:
+        c["share_pct"] = round(abs(c["shap_contribution_wh"]) / total_abs_shap * 100.0, 1)
+
+    naive_distance_wh = round(base_eco_energy, 2)
+    weather_delta_wh = round(shap_wind + shap_temp, 2)
+    ai_delta_wh = round(energy_wh - naive_distance_wh, 2)
+    method_attribution = {
+        "pure_math_and_graph_role": {
+            "algorithm": "Dijkstra / Multi-Hub Graph Pathfinding + Haversine Geometry",
+            "distance_km": round(dist_km, 2),
+            "bearing_deg": round(hub_bearing, 2),
+            "distance_only_naive_wh": naive_distance_wh,
+            "business_rules_applied": [
+                "Payload <= Drone Max Payload (kg)",
+                "Segment Energy <= 80% Usable Battery (20% Safety Reserve)",
+                "Relay Hub Compatible Battery Stock Check",
+            ],
+            "summary": (
+                "Pure math & graph algorithms compute Haversine segment distances, enumerate candidate direct/relay hub paths, "
+                "and enforce hard payload and 20% battery reserve rules."
+            ),
+        },
+        "research_ai_model_role": {
+            "model_name": "DJI Flight Energy ML Pipeline (dji_model.pkl) + Physics-Informed Residual",
+            "input_features_count": len(feature_dict),
+            "raw_ml_energy_wh": round(raw_model_energy, 2) if raw_model_energy is not None and not math.isnan(raw_model_energy) else None,
+            "final_ai_energy_wh": energy_wh,
+            "ai_vs_naive_delta_wh": ai_delta_wh,
+            "realtime_weather_applied": realtime_weather_applied,
+            "weather_source": "Open-Meteo Real-Time" if realtime_weather_applied else "Weather Test Sample Baseline",
+            "realtime_weather_delta_wh": weather_delta_wh,
+            "summary": (
+                f"Research AI model predicts nonlinear segment energy ({energy_wh:.1f} Wh vs {naive_distance_wh:.1f} Wh distance-only baseline, "
+                f"{ai_delta_wh:+.1f} Wh adjustment) using 16 flight & weather features including wind ({shap_wind:+.1f} Wh) and temperature ({temp:.1f}°C, {shap_temp:+.1f} Wh)."
+            ),
+        },
+    }
 
     ai_explanation = {
         "flight_speed_mps": safe_speed,
         "flight_speed_kmh": round(safe_speed * 3.6, 1),
         "flight_altitude_m": safe_alt,
         "total_energy_wh": energy_wh,
-        "feature_contributions": [
-            {
-                "feature": "speed",
-                "label": "Flight Speed",
-                "value": f"{safe_speed:.1f} m/s ({safe_speed * 3.6:.1f} km/h)",
-                "shap_contribution_wh": shap_speed,
-                "impact": speed_impact_desc
-            },
-            {
-                "feature": "altitude",
-                "label": "Flight Altitude",
-                "value": f"{safe_alt:.0f} m",
-                "shap_contribution_wh": shap_alt,
-                "impact": f"Cruise altitude {safe_alt:.0f}m {'increases climb energy by +' + str(shap_alt) + ' Wh' if shap_alt > 0 else 'optimizes low-altitude flight'}"
-            },
-            {
-                "feature": "distance",
-                "label": "Route Distance",
-                "value": f"{dist_km:.2f} km",
-                "shap_contribution_wh": shap_dist,
-                "impact": f"Flight distance contributes {shap_dist:.1f} Wh to baseline energy consumption"
-            },
-            {
-                "feature": "payload",
-                "label": "Cargo Payload",
-                "value": f"{payload_kg:.2f} kg",
-                "shap_contribution_wh": shap_payload,
-                "impact": f"Cargo payload increases motor lift power demand by +{shap_payload:.1f} Wh"
-            },
-            {
-                "feature": "wind",
-                "label": "Wind Effect",
-                "value": f"{wind_spd:.1f} m/s (angle {rel_angle:.0f}°)",
-                "shap_contribution_wh": shap_wind,
-                "impact": wind_impact_desc
-            }
-        ],
+        "feature_contributions": raw_contribs,
         "legs_breakdown": [
             {
                 "leg": 1,
@@ -262,6 +334,11 @@ def predict_flight_energy(
                 "action": f"Cruise flight {dist_km:.2f} km at {safe_speed:.1f} m/s (altitude {safe_alt:.0f}m)",
             }
         ],
+        "method_attribution": method_attribution,
+        "operator_summary": (
+            f"Estimated energy: {energy_wh:.1f} Wh for {dist_km:.2f} km with {payload_kg:.2f} kg cargo "
+            f"({weather_delta_wh:+.1f} Wh from live wind {wind_spd:.1f} m/s & temperature {temp:.1f}°C)."
+        ),
         "summary": (
             f"Cruise speed {safe_speed:.1f} m/s at {safe_alt:.0f}m altitude "
             + (
@@ -281,5 +358,6 @@ def predict_flight_energy(
         "energy_wh": energy_wh,
         "shap_values": shap_vals,
         "features": feature_dict,
-        "ai_explanation": ai_explanation
+        "ai_explanation": ai_explanation,
+        "method_attribution": method_attribution,
     }

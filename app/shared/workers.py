@@ -284,13 +284,12 @@ async def run_battery_charging_simulation(db: AsyncSession):
         current_charge = battery.charge_level_pct if battery.charge_level_pct is not None else 0
         
         if current_charge < 80:
-            # Giai đoạn 1 (CC): Sạc nhanh tuyến tính (ví dụ bơm 40% mỗi chu kỳ)
-            new_charge = current_charge + 40
+            # Giai đoạn 1 (CC): Sạc nhanh tuyến tính thực tế theo chu kỳ 5 phút (+6% mỗi chu kỳ)
+            new_charge = current_charge + 6
         else:
             # Giai đoạn 2 (CV): Sạc chậm dần theo hàm mũ (Exponential decay)
-            # Tốc độ sạc tỷ lệ thuận với lượng pin còn thiếu: Delta_SoC = k * (100 - SoC_current)
-            # Ở đây chọn hệ số suy giảm k = 0.5 (mỗi chu kỳ sạc được 50% phần dung lượng còn trống)
-            new_charge = current_charge + 0.5 * (100 - current_charge)
+            # Delta_SoC = 0.2 * (100 - SoC_current), tối thiểu +1% mỗi chu kỳ
+            new_charge = current_charge + max(1.0, 0.2 * (100 - current_charge))
             
         # Làm tròn số và chặn trần tối đa ở 100%
         battery.charge_level_pct = min(round(new_charge), 100)
