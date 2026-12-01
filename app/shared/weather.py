@@ -260,12 +260,12 @@ def evaluate_weather_safety(weather: Optional[WeatherData], altitude_m: float = 
         warnings.append(f"Extreme weather ({cond})")
 
     is_bad = len(warnings) > 0
-    temp_str = f"{temp:.0f}°C" if temp is not None else "N/A"
-    parts = [temp_str, f"Wind {eff_wind:.1f} m/s"]
-    if precip > 0:
-        parts.append(f"Rain {precip:.1f} mm")
-    parts.append(cond)
-    summary = " • ".join(parts)
+    temp_str = f"Temp {temp:.1f}°C" if temp is not None else "Temp N/A"
+    hum_str = f"Humidity {hum:.0f}%" if hum is not None else "Humidity N/A"
+    wind_str = f"Wind {eff_wind:.1f} m/s (gusts {eff_gust:.1f} m/s at {int(altitude_m)}m)"
+    precip_str = f"Rain {precip:.1f} mm" if precip > 0 else "No precipitation (0.0 mm)"
+    safety_str = f"Flight Advisory: {'; '.join(warnings)}" if is_bad else "Flight Safety: Clear for drone operations"
+    summary = " • ".join([cond, temp_str, hum_str, wind_str, precip_str, safety_str])
 
     return {
         "temperature_c": round(float(temp), 1) if temp is not None else None,

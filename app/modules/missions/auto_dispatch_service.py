@@ -106,25 +106,17 @@ def _compute_additive_shap(
 
     shap_values: dict[str, float] = {}
     feature_contributions: list[ShapFeatureAttribution] = []
-    total_abs_phi = sum(abs(p) for p in rounded_phis) or 1.0
     for (key, label, _), phi in zip(feature_specs, rounded_phis):
         shap_values[key] = phi
         direction = "positive" if phi > 0.05 else ("negative" if phi < -0.05 else "neutral")
-        raw_v = str(selected["raw_values"].get(key, "N/A"))
-        imp_txt = str(selected["impacts"].get(key, ""))
-        share_pct = round(abs(phi) / total_abs_phi * 100.0, 1)
-        op_expl = f"{label} ({raw_v}): {imp_txt}" if imp_txt else f"{label}: {raw_v} ({phi:+.2f} pts)"
         feature_contributions.append(
             ShapFeatureAttribution(
                 feature=key,
                 label=label,
-                raw_value=raw_v,
+                raw_value=str(selected["raw_values"].get(key, "N/A")),
                 shap_contribution=phi,
                 direction=direction,
-                impact=imp_txt,
-                operator_label=label,
-                share_pct=share_pct,
-                operator_explanation=op_expl,
+                impact=str(selected["impacts"].get(key, "")),
             )
         )
 
@@ -139,17 +131,6 @@ def _compute_additive_shap(
         for cand, cand_score in other_pairs[:max_counterfactuals]
     ]
 
-    top_pos = sorted(feature_contributions, key=lambda x: x.shap_contribution, reverse=True)
-    top_driver = top_pos[0] if top_pos else None
-    operator_summary = (
-        f"Selected {selected['label']} (score {total_score:.1f}/100 vs {base_value:.1f} average). "
-        + (
-            f"Main advantage: {top_driver.operator_label} ({top_driver.shap_contribution:+.1f} pts, {top_driver.share_pct:.0f}% weight)."
-            if top_driver
-            else why_selected
-        )
-    )
-
     return DecisionShapExplanation(
         selected_id=str(selected["id"]),
         selected_label=str(selected["label"]),
@@ -159,7 +140,6 @@ def _compute_additive_shap(
         shap_values=shap_values,
         feature_contributions=feature_contributions,
         why_selected=why_selected,
-        operator_summary=operator_summary,
         counterfactuals=counterfactuals,
     )
 
