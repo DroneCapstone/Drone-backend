@@ -23,7 +23,7 @@ class AvailableBatterySchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     
     id: str
-    serial_number: str
+    serial_number: Optional[str] = None
     capacity_wh: float
     status: str
     drone_id: Optional[Union[str, int]] = None

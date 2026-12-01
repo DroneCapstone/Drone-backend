@@ -260,12 +260,27 @@ def evaluate_weather_safety(weather: Optional[WeatherData], altitude_m: float = 
         warnings.append(f"Extreme weather ({cond})")
 
     is_bad = len(warnings) > 0
-    temp_str = f"{temp:.0f}°C" if temp is not None else "N/A"
-    parts = [temp_str, f"Wind {eff_wind:.1f} m/s"]
-    if precip > 0:
-        parts.append(f"Rain {precip:.1f} mm")
-    parts.append(cond)
-    summary = " • ".join(parts)
+    if is_bad:
+        if altitude_m >= 60.0 and eff_wind >= 8.0:
+            summary = (
+                f"Flight Advisory ({cond}): {'; '.join(warnings)}. "
+                "Upper-air wind shear increases drag and battery drain — prefer a lower-altitude (≤45m) or alternate detour corridor, or delay takeoff."
+            )
+        else:
+            summary = (
+                f"Flight Advisory ({cond}): {'; '.join(warnings)}. "
+                "Elevated flight risk and energy consumption — inspect battery safety margin (>=20%) or consider delaying dispatch."
+            )
+    elif eff_wind >= 5.0 or eff_gust >= 8.0 or precip >= 0.2:
+        summary = (
+            f"Flyable with Caution ({cond}): Moderate air resistance at {int(altitude_m)}m altitude "
+            "may slightly increase battery draw; maintain Eco/Safe cruise speed to protect landing reserve."
+        )
+    else:
+        summary = (
+            f"Optimal Flight Window ({cond}): Calm airflow and dry conditions keep aerodynamic drag minimal, "
+            "supporting normal cruise speed and reliable battery reserve."
+        )
 
     return {
         "temperature_c": round(float(temp), 1) if temp is not None else None,

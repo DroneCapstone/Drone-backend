@@ -1940,27 +1940,33 @@ def _populate_route_presentation_fields(
         "ENG": "ECO",
         "FAST": "FAST",
         "DETOUR": "DETOUR",
-        "SAFE": "SAFE",
-        "DISPATCH": "DISPATCH",
+        "SAFE": "DETOUR",
+        "DISPATCH": "DETOUR",
     }
 
     for idx, s in enumerate(routes_schemas):
         d = raw_data_list[idx] if idx < len(raw_data_list) else {}
         k = d.get("_route_key") or s.routeId.rsplit("-", 1)[-1]
+        subtype = d.get("_route_subtype") or ""
         delivery_legs = [lg for lg in s.legs_detail if not lg.is_dispatch]
         is_multi_leg = len(delivery_legs) > 1
         spd_kmh = int(round(float(s.flight_speed_mps or 10.0) * 3.6))
         alt_m = int(round(float(s.flight_altitude_m or 45.0)))
 
         strategy_code = strategy_map.get(k, k)
-        title_map = {
-            "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
-            "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
-            "DETOUR": "Alternate Corridor Relay" if is_multi_leg else "Alternate Direct Route",
-            "SAFE": "Safe Low-Speed Relay" if is_multi_leg else "Safe Low-Speed Fallback",
-            "DISPATCH": "Cross-Hub Drone Dispatch",
-        }
-        display_title = title_map.get(k, s.speed_profile_label or s.routeId)
+        if strategy_code == "DETOUR":
+            if d.get("override_cross_hub") or subtype == "dispatch":
+                display_title = "Alternate Detour (Cross-Hub)"
+            elif is_multi_leg:
+                display_title = "Alternate Corridor Relay"
+            else:
+                display_title = "Alternate Detour Route"
+        else:
+            title_map = {
+                "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
+                "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
+            }
+            display_title = title_map.get(k, s.speed_profile_label or s.routeId)
 
         if k == "DISPATCH" or d.get("override_cross_hub"):
             corridor_type = "CROSS_HUB_DISPATCH"
@@ -2665,12 +2671,6 @@ async def compute_mission_routes_internal(
         shap_payload_tot = 0.0
         shap_wind_tot = 0.0
         shap_alt_tot = 0.0
-        shap_temp_tot = 0.0
-        temp_vals: list[float] = []
-        naive_tot = 0.0
-        raw_ml_tot = 0.0
-        raw_ml_has_val = True
-        realtime_weather_segs = 0
         max_leg_wind = 0.0
         cond_labels: list[str] = []
         route_has_bad_weather = False
@@ -2701,20 +2701,6 @@ async def compute_mission_routes_internal(
             shap_payload_tot += float(s_leg.get("payload", 0.0))
             shap_wind_tot += float(s_leg.get("relative_wind_angle", 0.0))
             shap_alt_tot += float(s_leg.get("altitude", 0.0))
-            shap_temp_tot += float(s_leg.get("temperature_c", 0.0))
-
-            f_leg = pred_leg.get("features") or {}
-            if f_leg.get("temperature_c") is not None:
-                temp_vals.append(float(f_leg["temperature_c"]))
-            ma_leg = pred_leg.get("method_attribution") or {}
-            naive_tot += float((ma_leg.get("pure_math_and_graph_role") or {}).get("distance_only_naive_wh") or 0.0)
-            rml = (ma_leg.get("research_ai_model_role") or {}).get("raw_ml_energy_wh")
-            if rml is not None:
-                raw_ml_tot += float(rml)
-            else:
-                raw_ml_has_val = False
-            if (ma_leg.get("research_ai_model_role") or {}).get("realtime_weather_applied"):
-                realtime_weather_segs += 1
 
             max_leg_wind = max(max_leg_wind, float(w_eval.get("wind_speed_ms") or 0.0))
             if w_eval.get("condition_label") and w_eval["condition_label"] not in cond_labels:
@@ -2763,23 +2749,24 @@ async def compute_mission_routes_internal(
         shap_payload_tot = round(shap_payload_tot, 2)
         shap_wind_tot = round(shap_wind_tot, 2)
         shap_alt_tot = round(shap_alt_tot, 2)
-        shap_temp_tot = round(shap_temp_tot, 2)
-        avg_temp = round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else 26.0
         aggregated_shap = {
             "speed": shap_speed_tot,
             "distance": shap_dist_tot,
             "payload": shap_payload_tot,
             "relative_wind_angle": shap_wind_tot,
             "altitude": shap_alt_tot,
-            "temperature_c": shap_temp_tot,
         }
 
         diff_dist = round(tot_d - dist_direct, 2)
         diff_energy = round(tot_e - e_direct, 1)
         wind_impact = (
-            "Tailwind assists battery efficiency along the entire route"
+            f"Favorable tailwind across {len(seg_pairs)} flight leg(s) (peak wind {max_leg_wind:.1f} m/s, {cond_summary}) "
+            f"reduces propulsion load and saves {abs(shap_wind_tot):.1f} Wh along the corridor"
             if shap_wind_tot <= 0
-            else "Headwind increases aerodynamic drag across flight legs"
+            else (
+                f"Opposing headwind/crosswind across {len(seg_pairs)} flight leg(s) (peak wind {max_leg_wind:.1f} m/s, {cond_summary}) "
+                f"increases aerodynamic drag and adds +{shap_wind_tot:.1f} Wh to total energy demand"
+            )
         )
         if shap_speed_tot > 0:
             speed_impact = (
@@ -2799,130 +2786,65 @@ async def compute_mission_routes_internal(
         route_str = f"{' -> '.join([o_code] + mid_route_parts + [d_code])} ({profile_name} • {speed_kmh_int} km/h • Altitude {alt_int}m)"
         cond_summary = " / ".join(cond_labels[:3]) if cond_labels else "Clear"
 
-        relay_contribs = [] if is_fallback else [
-            {
-                "feature": "distance",
-                "label": "Route Distance",
-                "operator_label": "Flight Distance",
-                "value": f"{tot_d:.2f} km ({len(seg_pairs)} legs via {mid_names_str})",
-                "shap_contribution_wh": shap_dist_tot,
-                "impact": f"Multi-hub corridor spans {tot_d:.2f} km (+{diff_dist:.2f} km vs direct line, {'+' if diff_energy >= 0 else ''}{diff_energy:.1f} Wh vs direct Eco baseline)",
-                "operator_explanation": f"Multi-hub path covers {tot_d:.2f} km across {len(seg_pairs)} segments ({shap_dist_tot:.1f} Wh baseline).",
-            },
-            {
-                "feature": "payload",
-                "label": "Cargo Payload",
-                "operator_label": "Cargo Weight",
-                "value": f"{payload:.2f} kg",
-                "shap_contribution_wh": shap_payload_tot,
-                "impact": f"Carrying cargo payload over {tot_d:.2f} km adds +{shap_payload_tot:.1f} Wh consumption",
-                "operator_explanation": f"Carrying {payload:.2f} kg cargo adds +{shap_payload_tot:.1f} Wh lift demand.",
-            },
-            {
-                "feature": "speed",
-                "label": "Flight Speed",
-                "operator_label": "Cruise Speed",
-                "value": f"{speed_mps:.1f} m/s ({speed_kmh:.1f} km/h)",
-                "shap_contribution_wh": shap_speed_tot,
-                "impact": speed_impact,
-                "operator_explanation": speed_impact,
-            },
-            {
-                "feature": "altitude",
-                "label": "Flight Altitude",
-                "operator_label": "Cruise Altitude",
-                "value": f"{alt_int} m",
-                "shap_contribution_wh": shap_alt_tot,
-                "impact": (
-                    f"Higher cruise altitude ({alt_int}m) adds +{shap_alt_tot:.1f} Wh climb/wind-shear load"
-                    if shap_alt_tot > 0
-                    else f"Optimized cruise altitude ({alt_int}m) reduces climb energy and wind exposure ({shap_alt_tot:.1f} Wh)"
-                ),
-                "operator_explanation": f"Cruising at {alt_int}m {'adds +' + str(shap_alt_tot) + ' Wh climb load' if shap_alt_tot > 0 else 'keeps climb energy low'}.",
-            },
-            {
-                "feature": "wind",
-                "label": "Wind Effect",
-                "operator_label": "Headwind / Tailwind",
-                "value": f"Max {max_leg_wind:.1f} m/s ({cond_summary})",
-                "shap_contribution_wh": shap_wind_tot,
-                "impact": wind_impact,
-                "operator_explanation": f"Live wind up to {max_leg_wind:.1f} m/s: {wind_impact.lower()} ({shap_wind_tot:+.1f} Wh).",
-            },
-            {
-                "feature": "temperature_c",
-                "label": "Ambient Temperature",
-                "operator_label": "Air Temperature",
-                "value": f"{avg_temp:.1f} °C",
-                "shap_contribution_wh": shap_temp_tot,
-                "impact": (
-                    f"Ambient temperature {avg_temp:.1f}°C adds +{shap_temp_tot:.1f} Wh thermal resistance across {len(seg_pairs)} legs"
-                    if shap_temp_tot > 0
-                    else f"Ambient temperature {avg_temp:.1f}°C improves battery thermal efficiency ({shap_temp_tot:+.1f} Wh)"
-                ),
-                "operator_explanation": f"Ambient temperature {avg_temp:.1f}°C adjusts battery efficiency by {shap_temp_tot:+.1f} Wh.",
-            },
-        ]
-        _tot_abs_relay = sum(abs(c["shap_contribution_wh"]) for c in relay_contribs) or 1.0
-        for _rc in relay_contribs:
-            _rc["share_pct"] = round(abs(_rc["shap_contribution_wh"]) / _tot_abs_relay * 100.0, 1)
-
-        _naive_tot_r = round(naive_tot, 2)
-        _tot_e_r = round(tot_e, 2)
-        _ai_delta_r = round(_tot_e_r - _naive_tot_r, 2)
-        _wx_delta_r = round(shap_wind_tot + shap_temp_tot, 2)
-        relay_method_attribution = {
-            "pure_math_and_graph_role": {
-                "algorithm": "Dijkstra / Multi-Hub Graph Pathfinding + Haversine Geometry",
-                "distance_km": round(tot_d, 2),
-                "segments_count": len(seg_pairs),
-                "distance_only_naive_wh": _naive_tot_r,
-                "business_rules_applied": [
-                    "Payload <= Drone Max Payload (kg)",
-                    "Each Leg Energy <= 80% Usable Battery (20% Safety Reserve)",
-                    "Relay Hub Compatible Battery Stock Check",
-                ],
-                "summary": (
-                    f"Graph pathfinding (Dijkstra) enumerates {len(seg_pairs)}-segment candidate corridors via {mid_names_str} "
-                    "and enforces payload, 20% battery reserve, and relay swap stock constraints."
-                ),
-            },
-            "research_ai_model_role": {
-                "model_name": "DJI Flight Energy ML Pipeline (dji_model.pkl) + Physics-Informed Residual",
-                "input_features_count": 16,
-                "raw_ml_energy_wh": round(raw_ml_tot, 2) if raw_ml_has_val else None,
-                "final_ai_energy_wh": _tot_e_r,
-                "ai_vs_naive_delta_wh": _ai_delta_r,
-                "realtime_weather_applied": realtime_weather_segs > 0,
-                "weather_source": "Open-Meteo Real-Time" if realtime_weather_segs > 0 else "Weather Test Sample Baseline",
-                "realtime_weather_delta_wh": _wx_delta_r,
-                "summary": (
-                    f"Research AI model computes dynamic per-segment energy weights ({_tot_e_r:.1f} Wh vs {_naive_tot_r:.1f} Wh naive distance formula, "
-                    f"{_ai_delta_r:+.1f} Wh adjustment) under live wind ({shap_wind_tot:+.1f} Wh) and temperature ({avg_temp:.1f}°C, {shap_temp_tot:+.1f} Wh) "
-                    "to verify whether a direct flight or relay swap is required."
-                ),
-            },
-        }
-
         relay_ai_explanation = {
             "flight_speed_mps": speed_mps,
             "flight_speed_kmh": speed_kmh,
             "flight_altitude_m": altitude_m,
-            "total_energy_wh": _tot_e_r,
-            "feature_contributions": relay_contribs,
+            "total_energy_wh": round(tot_e, 2),
+            "feature_contributions": [] if is_fallback else [
+                {
+                    "feature": "distance",
+                    "label": "Route Distance",
+                    "value": f"{tot_d:.2f} km ({len(seg_pairs)} legs via {mid_names_str})",
+                    "shap_contribution_wh": shap_dist_tot,
+                    "impact": f"Multi-hub corridor spans {tot_d:.2f} km (+{diff_dist:.2f} km vs direct line, {'+' if diff_energy >= 0 else ''}{diff_energy:.1f} Wh vs direct Eco baseline)",
+                },
+                {
+                    "feature": "payload",
+                    "label": "Cargo Payload",
+                    "value": f"{payload:.2f} kg",
+                    "shap_contribution_wh": shap_payload_tot,
+                    "impact": f"Carrying cargo payload over {tot_d:.2f} km adds +{shap_payload_tot:.1f} Wh consumption",
+                },
+                {
+                    "feature": "speed",
+                    "label": "Flight Speed",
+                    "value": f"{speed_mps:.1f} m/s ({speed_kmh:.1f} km/h)",
+                    "shap_contribution_wh": shap_speed_tot,
+                    "impact": speed_impact,
+                },
+                {
+                    "feature": "altitude",
+                    "label": "Flight Altitude",
+                    "value": f"{alt_int} m",
+                    "shap_contribution_wh": shap_alt_tot,
+                    "impact": (
+                        f"Higher cruise altitude ({alt_int}m) adds +{shap_alt_tot:.1f} Wh climb/wind-shear load"
+                        if shap_alt_tot > 0
+                        else f"Optimized cruise altitude ({alt_int}m) reduces climb energy and wind exposure ({shap_alt_tot:.1f} Wh)"
+                    ),
+                },
+                {
+                    "feature": "wind",
+                    "label": "Wind Effect",
+                    "value": f"Max {max_leg_wind:.1f} m/s ({cond_summary})",
+                    "shap_contribution_wh": shap_wind_tot,
+                    "impact": wind_impact,
+                },
+            ],
             "legs_breakdown": legs_breakdown,
-            "method_attribution": relay_method_attribution,
-            "operator_summary": (
-                f"{profile_name} route via {mid_names_str} ({tot_d:.2f} km, {len(seg_pairs)} legs) uses {_tot_e_r:.1f} Wh "
-                f"with {_wx_delta_r:+.1f} Wh live weather & temperature adjustment."
-            ),
             "summary": summary_override or (
-                f"Fallback relay route via {mid_names_str}. Total distance {tot_d:.2f} km, "
-                f"energy consumption {tot_e:.1f} Wh. Relay leg energy exceeds safe battery reserve (80%) or compatible stock is unavailable."
+                f"Fallback relay route via {mid_names_str} covering {tot_d:.2f} km across {len(seg_pairs)} legs. "
+                f"Total predicted energy is {tot_e:.1f} Wh (distance {shap_dist_tot:.1f} Wh, payload {shap_payload_tot:+.1f} Wh, "
+                f"speed/altitude {round(shap_speed_tot + shap_alt_tot, 1):+.1f} Wh, wind {shap_wind_tot:+.1f} Wh under {cond_summary}), "
+                f"but at least one relay leg exceeds the 80% safe battery reserve or lacks compatible swap stock."
                 if is_fallback
                 else (
-                    f"{profile_name} multi-hub route via {len(path) - 2} battery swap stop(s) ({mid_names_str}). "
-                    f"Total distance {tot_d:.2f} km, total energy {tot_e:.1f} Wh at {speed_kmh_int} km/h across {len(seg_pairs)} feasible legs."
+                    f"{profile_name} multi-hub route via {len(path) - 2} battery swap stop(s) ({mid_names_str}) covering {tot_d:.2f} km "
+                    f"across {len(seg_pairs)} feasible legs at {speed_kmh_int} km/h and {alt_int}m altitude. "
+                    f"Distance & {payload:.2f} kg payload require {round(shap_dist_tot + shap_payload_tot, 1):.1f} Wh, "
+                    f"cruise profile adjusts {round(shap_speed_tot + shap_alt_tot, 1):+.1f} Wh, and weather ({cond_summary}, max {max_leg_wind:.1f} m/s) "
+                    f"contributes {shap_wind_tot:+.1f} Wh for a total predicted consumption of {tot_e:.1f} Wh."
                 )
             ),
         }
@@ -2941,7 +2863,6 @@ async def compute_mission_routes_internal(
             "speed_profile_label": f"{profile_name} ({speed_kmh_int} km/h • Altitude {alt_int}m)",
             "shap_values": aggregated_shap,
             "ai_explanation": relay_ai_explanation,
-            "method_attribution": relay_method_attribution,
             "legs_detail": legs_detail,
             "route_string": route_str,
             "cost_metric": tot_e + tot_d * 2,
@@ -3273,7 +3194,7 @@ async def compute_mission_routes_internal(
             altitude_m=40.0,
             profile_name="Safe Low-Speed Relay",
         )
-        raw_routes.append({"key": "SAFE", "type": "safe", "data": safe_relay_data})
+        raw_routes.append({"key": "DETOUR", "type": "safe", "data": safe_relay_data})
     else:
         # Không có trạm trung gian nào nằm giữa đường bay (các trạm khác đều xa hơn Hub đích)
         # -> Tuyệt đối không vẽ đường vòng vô lý! Thay bằng Trường hợp 2: Điều phối Drone từ trạm lân cận gần nhất
@@ -3416,7 +3337,7 @@ async def compute_mission_routes_internal(
                     "override_compat_models": sb_compat,
                     "override_home_hub": sb_hub,
                 }
-                raw_routes.append({"key": "DISPATCH", "type": "dispatch", "data": disp_opt_data})
+                raw_routes.append({"key": "DETOUR", "type": "dispatch", "data": disp_opt_data})
                 standby_route_added = True
 
         if not standby_route_added:
@@ -3472,7 +3393,7 @@ async def compute_mission_routes_internal(
                 "route_string": safe_str,
                 "no_relay_note": "No intermediate hub lies along the flight path (avoids detouring farther than the destination hub)",
             }
-            raw_routes.append({"key": "SAFE", "type": "safe", "data": r_safe})
+            raw_routes.append({"key": "DETOUR", "type": "safe", "data": r_safe})
 
     # Bộ kiểm tra chữ ký tuyến (Route Signature Guard): bảo đảm không bao giờ trả về 2 tuyến giống hệt nhau
     def _route_sig(entry: dict) -> tuple:
@@ -3708,13 +3629,6 @@ async def compute_mission_routes_internal(
             risk = "HIGH"
         confidence_pct = 65 if route_weather_schema.is_bad_weather else (90 if risk == "LOW" else (85 if risk == "MEDIUM" else 75))
 
-        ai_exp_copy = copy.deepcopy(d.get("ai_explanation")) if isinstance(d.get("ai_explanation"), dict) else d.get("ai_explanation")
-        if isinstance(ai_exp_copy, dict) and opt_bat_cap > 0:
-            for fc in ai_exp_copy.get("feature_contributions") or []:
-                if isinstance(fc, dict) and fc.get("shap_contribution_wh") is not None:
-                    fc["battery_pct_impact"] = round(float(fc["shap_contribution_wh"]) / float(opt_bat_cap) * 100.0, 2)
-        route_method_attr = d.get("method_attribution") or (ai_exp_copy.get("method_attribution") if isinstance(ai_exp_copy, dict) else None)
-
         schema = RouteOptionSchema(
             routeId=f"R-{order.id}-{k}",
             route_string=d["route_string"],
@@ -3787,10 +3701,10 @@ async def compute_mission_routes_internal(
             weather=route_weather_schema,
             weather_summary=route_weather_schema.weather_summary,
             shap_values=d.get("shap_values"),
-            ai_explanation=ai_exp_copy,
-            method_attribution=route_method_attr,
+            ai_explanation=d.get("ai_explanation"),
         )
         d["_route_key"] = k
+        d["_route_subtype"] = entry.get("type", "")
         routes_schemas.append(schema)
         raw_data_list.append(d)
 
@@ -3890,7 +3804,25 @@ async def compute_mission_routes_internal(
                 s.recommended = True
                 s.is_selectable = True
                 s.unselectable_reason = None
-                if "DETOUR" in s.routeId:
+                if "DETOUR" in s.routeId and (d.get("_route_subtype") == "dispatch" or d.get("override_cross_hub")):
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {weather_avoided_note}"
+                        f"Dispatch Drone from nearby hub {s.drone_home_hub_name} to {origin_hub.name} for pickup and deliver to {dest_hub.name} "
+                        f"(total {s.predictedEnergyWh:.1f} Wh, reserve {s.remainingBatteryPct}%). {s_bat_note}{weather_note}"
+                    ).strip()
+                elif "DETOUR" in s.routeId and d.get("_route_subtype") == "safe":
+                    intro = (
+                        weather_avoided_note
+                        if weather_avoided_note
+                        else "Primary routes (Energy Saver / Express Fast) cannot meet safety thresholds. "
+                    )
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
+                        f"Safe low-speed flight ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m) maximizes battery reserve "
+                        f"and flight stability (total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
+                        f"{s_bat_note}{swap_summary}{weather_note}"
+                    ).strip()
+                elif "DETOUR" in s.routeId:
                     relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
                     intro = (
                         weather_avoided_note
@@ -3901,24 +3833,6 @@ async def compute_mission_routes_internal(
                         f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
                         f"Contingency relay route via battery swap hub(s) {relays_str} ensures safe energy reserves to complete the mission "
                         f"(total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
-                        f"{s_bat_note}{swap_summary}{weather_note}"
-                    ).strip()
-                elif "DISPATCH" in s.routeId:
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {weather_avoided_note}"
-                        f"Dispatch Drone from nearby hub {s.drone_home_hub_name} to {origin_hub.name} for pickup and deliver to {dest_hub.name} "
-                        f"(total {s.predictedEnergyWh:.1f} Wh, reserve {s.remainingBatteryPct}%). {s_bat_note}{weather_note}"
-                    ).strip()
-                elif "SAFE" in s.routeId:
-                    intro = (
-                        weather_avoided_note
-                        if weather_avoided_note
-                        else "Primary routes (Energy Saver / Express Fast) cannot meet safety thresholds. "
-                    )
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
-                        f"Safe low-speed flight ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m) maximizes battery reserve "
-                        f"and flight stability (total {s.predictedEnergyWh:.1f} Wh, max leg {s.batteryConsumptionPct}% / reserve {s.remainingBatteryPct}%). "
                         f"{s_bat_note}{swap_summary}{weather_note}"
                     ).strip()
                 elif "FAST" in s.routeId:
@@ -3946,24 +3860,13 @@ async def compute_mission_routes_internal(
                 s.recommended = False
                 s.is_selectable = True
                 s.unselectable_reason = None
-                if "DETOUR" in s.routeId:
-                    relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
-                    diff_d = round(s.distanceKm - eng_ref_route.distanceKm, 2)
-                    diff_e = round(s.predictedEnergyWh - eng_ref_route.predictedEnergyWh, 1)
-                    diff_e_sign = "+" if diff_e >= 0 else ""
+                if "DETOUR" in s.routeId and (d.get("_route_subtype") == "dispatch" or d.get("override_cross_hub")):
                     s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Corridor Relay route: Stop at {relays_str} for battery swap. "
-                        f"Reserved as an alternate corridor to bypass primary battery deficits or bad weather "
-                        f"({'+' if diff_d >= 0 else ''}{diff_d:.2f} km, {diff_e_sign}{diff_e:.1f} Wh vs Energy Saver; "
-                        f"Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{swap_summary}{weather_note}"
-                    ).strip()
-                elif "DISPATCH" in s.routeId:
-                    s.reason = (
-                        f"{opt_disp_prefix}{bad_weather_prefix}Case 2 — Cross-Hub Drone Dispatch: No intermediate hub lies along the route (avoids longer detours past destination). "
+                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Detour (Cross-Hub Dispatch): No intermediate hub lies along the route (avoids longer detours past destination). "
                         f"This option dispatches Drone {s.suggestedDroneId} from {s.drone_home_hub_name} to {origin_hub.name} for pickup and delivers to {dest_hub.name} "
                         f"(Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{weather_note}"
                     ).strip()
-                elif "SAFE" in s.routeId:
+                elif "DETOUR" in s.routeId and d.get("_route_subtype") == "safe":
                     if is_multi_leg:
                         s.reason = (
                             f"{opt_disp_prefix}{bad_weather_prefix}Safe Low-Speed Relay route ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m): "
@@ -3978,6 +3881,17 @@ async def compute_mission_routes_internal(
                             f"Direct flight at {spd_mps:.0f} m/s ({spd_kmh} km/h • Altitude {alt_m}m) to maximize safety reserve margin "
                             f"(Distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh, duration {s.predictedDurationMin} min). {s_bat_note}{weather_note}"
                         ).strip()
+                elif "DETOUR" in s.routeId:
+                    relays_str = " -> ".join([leg.to_hub_code for leg in s.legs_detail[:-1]])
+                    diff_d = round(s.distanceKm - eng_ref_route.distanceKm, 2)
+                    diff_e = round(s.predictedEnergyWh - eng_ref_route.predictedEnergyWh, 1)
+                    diff_e_sign = "+" if diff_e >= 0 else ""
+                    s.reason = (
+                        f"{opt_disp_prefix}{bad_weather_prefix}Alternate Corridor Relay route: Stop at {relays_str} for battery swap. "
+                        f"Reserved as an alternate corridor to bypass primary battery deficits or bad weather "
+                        f"({'+' if diff_d >= 0 else ''}{diff_d:.2f} km, {diff_e_sign}{diff_e:.1f} Wh vs Energy Saver; "
+                        f"Total distance {s.distanceKm} km, {s.predictedEnergyWh:.1f} Wh). {s_bat_note}{swap_summary}{weather_note}"
+                    ).strip()
                 elif "ENG" in s.routeId:
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}{flight_mode_phrase} Energy Saver route ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m): "
