@@ -224,6 +224,7 @@ class RouteOptionSchema(BaseModel):
     speed_profile_label: Optional[str] = None
     weather: Optional[RouteWeatherSchema] = None
     weather_summary: Optional[str] = None
+    hub_weather_forecast: Optional[list] = None  # Thời tiết tại từng Hub theo thời gian bay tích lũy
     shap_values: Optional[Dict[str, float]] = None
     ai_explanation: Optional[Union[AIExplanationSchema, Dict[str, Any]]] = None
     # Trường chuẩn hóa cho FE hiển thị tách bạch các phương án tuyến bay
