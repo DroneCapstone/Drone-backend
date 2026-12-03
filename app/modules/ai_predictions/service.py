@@ -196,32 +196,85 @@ def predict_flight_energy(
     }
 
     # Đóng gói AI Explanation
+    base_energy_label = round(shap_dist + shap_payload, 1)
+    speed_kmh = round(safe_speed * 3.6, 1)
+    eco_speed_kmh = 36.0  # 10 m/s baseline
+
     if shap_speed > 0:
+        speed_factor_pct = round((pow(safe_speed / 10.0, 1.8) - 1.0) * 0.45 * 100, 1)
         speed_impact_desc = (
-            f"Aerodynamic drag at high speed ({safe_speed:.1f} m/s) increases energy consumption by +{shap_speed:.1f} Wh"
+            f"At {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h), aerodynamic drag scales as v^2 and propulsion power as v^3. "
+            f"Compared to Eco baseline (10.0 m/s / 36.0 km/h), the speed increase factor is "
+            f"(({safe_speed:.1f}/10.0)^1.8 - 1.0) × 45% = +{speed_factor_pct}% extra energy on top of baseline {base_energy_label:.1f} Wh. "
+            f"Result: +{shap_speed:.1f} Wh added to reach the destination faster."
         )
     elif shap_speed < 0:
         speed_impact_desc = (
-            f"Low-speed safety cruise ({safe_speed:.1f} m/s) reduces aerodynamic drag ({shap_speed:.1f} Wh) for maximum reserve"
+            f"Flying at {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h) is below the Eco baseline (10.0 m/s). "
+            f"Lower speed reduces aerodynamic drag (drag ∝ v²), saving approximately 4% of baseline energy. "
+            f"Formula: -4% × {base_energy_label:.1f} Wh = {shap_speed:.1f} Wh saved, extending battery reserve for safety margin."
         )
     else:
-        speed_impact_desc = "Eco cruise speed (10.0 m/s) optimizes energy efficiency with no excess drag penalty"
+        speed_impact_desc = (
+            f"Flying at exactly 10.0 m/s (36.0 km/h) — the energy-optimal Eco cruise speed. "
+            f"At this speed, aerodynamic drag penalty is minimized and lift efficiency is maximized. "
+            f"Speed contribution: 0.0 Wh (no excess drag compared to baseline)."
+        )
+
     if shap_wind < 0:
+        headwind_wh = round(abs(headwind_comp) * 0.12 * dist_km, 2)
         wind_impact_desc = (
-            f"Favorable tailwind ({wind_spd:.1f} m/s, gusts {wind_gust:.1f} m/s at relative angle {rel_angle:.0f}°, "
-            f"ambient {temp:.1f}°C, {hum:.0f}% humidity) assists cruise propulsion and saves {abs(shap_wind):.1f} Wh"
+            f"Wind: {wind_spd:.1f} m/s (gusts {wind_gust:.1f} m/s), bearing angle {rel_angle:.0f}° relative to flight path. "
+            f"cos({rel_angle:.0f}°) = {math.cos(math.radians(rel_angle)):.2f} → headwind component = {headwind_comp:.2f} m/s. "
+            f"Since headwind < 0, this is a tailwind — reduces propulsion drag. "
+            f"Formula: {headwind_comp:.2f} × 0.12 × {dist_km:.2f} km = {shap_wind:.1f} Wh saved. "
+            f"Temperature {temp:.1f}°C, humidity {hum:.0f}% (affects air density, already factored into wind model)."
         )
     elif shap_wind > 0:
+        rain_note = f" Rain drag: {precip:.1f} mm × 0.25 × {dist_km:.2f} km = +{rain_drag:.2f} Wh." if precip > 0.2 else ""
         wind_impact_desc = (
-            f"Opposing headwind/crosswind ({wind_spd:.1f} m/s, gusts {wind_gust:.1f} m/s at relative angle {rel_angle:.0f}°, "
-            f"ambient {temp:.1f}°C, {hum:.0f}% humidity"
-            + (f", rain {precip:.1f} mm" if precip > 0.2 else "")
-            + f") increases aerodynamic drag and adds +{shap_wind:.1f} Wh consumption"
+            f"Wind: {wind_spd:.1f} m/s (gusts {wind_gust:.1f} m/s), bearing angle {rel_angle:.0f}° relative to flight path. "
+            f"cos({rel_angle:.0f}°) = {math.cos(math.radians(rel_angle)):.2f} → headwind component = {headwind_comp:.2f} m/s. "
+            f"Formula: {headwind_comp:.2f} × 0.12 × {dist_km:.2f} km = +{round(headwind_comp * 0.12 * dist_km, 2):.2f} Wh.{rain_note} "
+            f"Total wind penalty: +{shap_wind:.1f} Wh. "
+            f"Temperature {temp:.1f}°C, humidity {hum:.0f}%."
         )
     else:
         wind_impact_desc = (
-            f"Neutral crosswind ({wind_spd:.1f} m/s, gusts {wind_gust:.1f} m/s at {rel_angle:.0f}°, "
-            f"ambient {temp:.1f}°C, {hum:.0f}% humidity) imposes negligible net drag (0.0 Wh)"
+            f"Wind: {wind_spd:.1f} m/s at {rel_angle:.0f}° relative angle. "
+            f"cos({rel_angle:.0f}°) ≈ 0 → headwind component ≈ 0 m/s (pure crosswind, no net drag/assist). "
+            f"Wind contribution: 0.0 Wh."
+        )
+
+    dist_impact_desc = (
+        f"Baseline energy rate: 15.0 Wh/km (physics-informed constant for DJI-class drone at Eco cruise). "
+        f"Formula: {dist_km:.2f} km × 15.0 Wh/km = {shap_dist:.1f} Wh. "
+        f"This covers hover thrust, overcoming gravity, and aerodynamic profile drag over the full route length."
+    )
+
+    payload_impact_desc = (
+        f"Carrying {payload_kg:.2f} kg adds extra lift force proportional to weight × distance. "
+        f"Formula: {dist_km:.2f} km × {payload_kg:.2f} kg × 2.2 Wh/(kg·km) = +{shap_payload:.1f} Wh. "
+        f"The 2.2 Wh/(kg·km) coefficient is derived from motor power curve measurements at Eco cruise speed. "
+        + (f"If payload were 0 kg, this route would save {shap_payload:.1f} Wh (total would be ~{round(energy_wh - shap_payload, 1):.1f} Wh)." if payload_kg > 0 else "")
+    )
+
+    if safe_alt > 50.0:
+        alt_impact_desc = (
+            f"Flying at {safe_alt:.0f}m (above 50m baseline). Each meter above 50m adds climb energy and upper-air wind shear. "
+            f"Formula: ({safe_alt:.0f} - 50) × 0.04 Wh/m × {dist_km:.2f} km = +{shap_alt:.1f} Wh. "
+            f"At {safe_alt:.0f}m, wind speed is ~{wind_mult*100-100:.0f}% higher than ground level (wind shear effect)."
+        )
+    elif safe_alt < 50.0:
+        alt_impact_desc = (
+            f"Flying at {safe_alt:.0f}m (below 50m baseline). Lower altitude reduces climb energy and avoids upper-air wind shear. "
+            f"Formula: -(50 - {safe_alt:.0f}) × 0.02 Wh/m × {dist_km:.2f} km = {shap_alt:.1f} Wh saved. "
+            f"Trade-off: lower altitude may require more obstacle avoidance maneuvers in urban areas."
+        )
+    else:
+        alt_impact_desc = (
+            f"Flying at exactly 50m — the standard urban airspace altitude (QCVN compliant). "
+            f"No altitude penalty or saving. This is the reference baseline for altitude SHAP calculation."
         )
 
     ai_explanation = {
@@ -229,42 +282,52 @@ def predict_flight_energy(
         "flight_speed_kmh": round(safe_speed * 3.6, 1),
         "flight_altitude_m": safe_alt,
         "total_energy_wh": energy_wh,
+        "formula": f"Total = distance({shap_dist:.1f}) + payload({shap_payload:.1f}) + speed({shap_speed:+.1f}) + altitude({shap_alt:+.1f}) + wind({shap_wind:+.1f}) = {energy_wh:.1f} Wh",
         "feature_contributions": [
-            {
-                "feature": "speed",
-                "label": "Flight Speed",
-                "value": f"{safe_speed:.1f} m/s ({safe_speed * 3.6:.1f} km/h)",
-                "shap_contribution_wh": shap_speed,
-                "impact": speed_impact_desc
-            },
-            {
-                "feature": "altitude",
-                "label": "Flight Altitude",
-                "value": f"{safe_alt:.0f} m",
-                "shap_contribution_wh": shap_alt,
-                "impact": f"Cruise altitude {safe_alt:.0f}m {'increases climb energy by +' + str(shap_alt) + ' Wh' if shap_alt > 0 else 'optimizes low-altitude flight'}"
-            },
             {
                 "feature": "distance",
                 "label": "Route Distance",
                 "value": f"{dist_km:.2f} km",
                 "shap_contribution_wh": shap_dist,
-                "impact": f"Flight distance contributes {shap_dist:.1f} Wh to baseline energy consumption"
+                "formula": f"{dist_km:.2f} km × 15.0 Wh/km = {shap_dist:.1f} Wh",
+                "impact": dist_impact_desc,
             },
             {
                 "feature": "payload",
                 "label": "Cargo Payload",
                 "value": f"{payload_kg:.2f} kg",
                 "shap_contribution_wh": shap_payload,
-                "impact": f"Cargo payload increases motor lift power demand by +{shap_payload:.1f} Wh"
+                "formula": f"{dist_km:.2f} km × {payload_kg:.2f} kg × 2.2 Wh/(kg·km) = {shap_payload:.1f} Wh",
+                "impact": payload_impact_desc,
+            },
+            {
+                "feature": "speed",
+                "label": "Flight Speed",
+                "value": f"{safe_speed:.1f} m/s ({speed_kmh:.1f} km/h)",
+                "shap_contribution_wh": shap_speed,
+                "formula": f"(({safe_speed:.1f}/10.0)^1.8 - 1.0) × 45% × {base_energy_label:.1f} Wh = {shap_speed:+.1f} Wh",
+                "impact": speed_impact_desc,
+            },
+            {
+                "feature": "altitude",
+                "label": "Flight Altitude",
+                "value": f"{safe_alt:.0f} m",
+                "shap_contribution_wh": shap_alt,
+                "formula": (
+                    f"({safe_alt:.0f} - 50) × 0.04 × {dist_km:.2f} = {shap_alt:+.1f} Wh"
+                    if safe_alt != 50.0
+                    else "Altitude = 50m baseline → 0.0 Wh"
+                ),
+                "impact": alt_impact_desc,
             },
             {
                 "feature": "wind",
                 "label": "Wind Effect",
-                "value": f"{wind_spd:.1f} m/s (angle {rel_angle:.0f}°)",
+                "value": f"{wind_spd:.1f} m/s @ {rel_angle:.0f}° ({temp:.1f}°C, {hum:.0f}% humidity)",
                 "shap_contribution_wh": shap_wind,
-                "impact": wind_impact_desc
-            }
+                "formula": f"cos({rel_angle:.0f}°) × {wind_spd:.1f} m/s × 0.12 × {dist_km:.2f} km = {shap_wind:+.1f} Wh",
+                "impact": wind_impact_desc,
+            },
         ],
         "legs_breakdown": [
             {
@@ -279,20 +342,15 @@ def predict_flight_energy(
             }
         ],
         "summary": (
-            f"Over a {dist_km:.2f} km corridor carrying {payload_kg:.2f} kg cargo, baseline propulsion and lift require "
-            f"{round(shap_dist + shap_payload, 1):.1f} Wh ({shap_dist:.1f} Wh distance + {shap_payload:.1f} Wh payload). "
-            f"Cruising at {safe_speed:.1f} m/s ({round(safe_speed * 3.6, 1)} km/h) and {safe_alt:.0f}m altitude "
-            + (
-                f"increases aerodynamic and climb demand by +{round(shap_speed + shap_alt, 1):.1f} Wh to prioritize faster transit"
-                if (shap_speed + shap_alt) > 0
-                else (
-                    f"reduces aerodynamic drag and climb load by {round(shap_speed + shap_alt, 1):.1f} Wh for higher battery safety margin"
-                    if (shap_speed + shap_alt) < 0
-                    else "maintains optimal cruise efficiency with zero excess drag penalty"
-                )
-            )
-            + f", while weather conditions (wind {wind_spd:.1f} m/s at {rel_angle:.0f}°, {temp:.1f}°C, {hum:.0f}% humidity) "
-            + f"contribute {shap_wind:+.1f} Wh, resulting in a total predicted consumption of {energy_wh:.1f} Wh."
+            f"Route: {dist_km:.2f} km | Payload: {payload_kg:.2f} kg | Speed: {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h) | Altitude: {safe_alt:.0f}m\n"
+            f"Energy breakdown: "
+            f"distance {shap_dist:.1f} Wh ({dist_km:.2f} km × 15.0 Wh/km) "
+            f"+ payload {shap_payload:.1f} Wh ({payload_kg:.2f} kg × {dist_km:.2f} km × 2.2 Wh/kg/km) "
+            f"+ speed {shap_speed:+.1f} Wh (v={safe_speed:.1f} m/s, {'above' if safe_speed > 10 else 'below'} 10.0 m/s Eco baseline, drag ∝ v^2) "
+            f"+ altitude {shap_alt:+.1f} Wh ({safe_alt:.0f}m vs 50m baseline) "
+            f"+ wind {shap_wind:+.1f} Wh (headwind component {headwind_comp:.2f} m/s at {rel_angle:.0f}°) "
+            f"= {energy_wh:.1f} Wh total. "
+            f"Battery safety reserve after landing: estimated {max(0, 100 - round(energy_wh / max(dist_km * 2, 1), 0)):.0f}%+ depending on drone capacity."
         )
     }
 
