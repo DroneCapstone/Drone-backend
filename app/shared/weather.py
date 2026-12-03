@@ -200,6 +200,163 @@ async def fetch_weather(lat: float, lng: float, use_cache: bool = True) -> Optio
     return await _fetch_weather_network(lat, lng, cache_key, use_cache)
 
 
+async def fetch_weather_at(
+    lat: float,
+    lng: float,
+    offset_minutes: float = 0.0,
+) -> Optional[WeatherData]:
+    """
+    Lấy thời tiết tại tọa độ (lat, lng) tại thời điểm now + offset_minutes.
+
+    - offset_minutes = 0 → thời tiết hiện tại (dùng fetch_weather thường)
+    - offset_minutes > 0 → dự báo tương lai qua Open-Meteo hourly forecast
+
+    Open-Meteo hourly có độ phân giải 1 giờ. Hàm này lấy slot giờ gần nhất
+    với now + offset_minutes (làm tròn đến giờ gần nhất).
+
+    Cache key gồm cả (lat_grid, lng_grid, hour_offset) để tránh nhiễu với current cache.
+    """
+    if offset_minutes <= 0:
+        return await fetch_weather(lat, lng)
+
+    # Làm tròn offset về giờ gần nhất (Open-Meteo hourly resolution = 1h)
+    offset_hours = max(0, round(offset_minutes / 60.0))
+
+    if offset_hours == 0:
+        return await fetch_weather(lat, lng)
+
+    # Giới hạn forecast 48 giờ (Open-Meteo free tier)
+    offset_hours = min(offset_hours, 48)
+
+    cache_key = (_weather_grid_key(lat, lng)[0], _weather_grid_key(lat, lng)[1], offset_hours)
+    now_mono = time.monotonic()
+
+    # Cache hourly riêng (TTL 30 phút — ít thay đổi hơn current)
+    if cache_key in _WEATHER_CACHE:
+        cached_at, cached_data = _WEATHER_CACHE[cache_key]
+        if now_mono - cached_at <= 1800.0 and cached_data is not None:
+            return cached_data
+
+    lat_r = round(float(lat), 4)
+    lng_r = round(float(lng), 4)
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat_r}&longitude={lng_r}"
+        f"&hourly=temperature_2m,apparent_temperature,dew_point_2m,"
+        f"relative_humidity_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m,"
+        f"precipitation,surface_pressure,cloud_cover,weather_code"
+        f"&wind_speed_unit=ms"
+        f"&forecast_hours={offset_hours + 1}"
+        f"&timezone=Asia%2FHo_Chi_Minh"
+    )
+
+    try:
+        client = _get_weather_async_client()
+        resp = await client.get(url)
+        if resp.status_code != 200:
+            _set_weather_cache(cache_key, None)
+            return None
+
+        hourly = resp.json().get("hourly", {})
+        times = hourly.get("time", [])
+        if not times or offset_hours >= len(times):
+            # Fallback về current
+            return await fetch_weather(lat, lng)
+
+        idx = min(offset_hours, len(times) - 1)
+
+        def _h(key):
+            vals = hourly.get(key, [])
+            return vals[idx] if idx < len(vals) else None
+
+        w_code = _h("weather_code")
+        cond_label = weather_description(int(w_code)) if w_code is not None else "Clear sky"
+
+        w_obj = WeatherData(
+            temperature=_h("temperature_2m"),
+            apparent_temperature=_h("apparent_temperature"),
+            dew_point=_h("dew_point_2m"),
+            humidity=_h("relative_humidity_2m"),
+            wind_speed=_h("wind_speed_10m"),
+            wind_gust=_h("wind_gusts_10m"),
+            wind_direction=_h("wind_direction_10m"),
+            precipitation=_h("precipitation"),
+            pressure=_h("surface_pressure"),
+            cloud_cover=_h("cloud_cover"),
+            weather_code=int(w_code) if w_code is not None else None,
+            condition_label=cond_label,
+        )
+
+        _set_weather_cache(cache_key, w_obj)
+        return w_obj
+
+    except Exception:
+        _set_weather_cache(cache_key, None)
+        return await fetch_weather(lat, lng)
+
+
+async def fetch_route_weather(
+    hubs: list,
+    leg_durations_min: list[float],
+    altitude_m: float = 50.0,
+) -> list[dict]:
+    """
+    Lấy thời tiết tại từng Hub theo thời gian bay tích lũy.
+
+    Args:
+        hubs: list of Hub objects có .latitude, .longitude, .name, .id
+              Độ dài = số hub trong route (bao gồm origin + relays + destination)
+              Ví dụ: [HubA, HubRelay, HubB] cho 2-leg mission
+        leg_durations_min: thời gian bay từng leg (phút)
+              Ví dụ: [14.5, 12.0] cho 2 legs
+        altitude_m: độ cao bay để evaluate wind shear
+
+    Returns:
+        list[dict] mỗi phần tử ứng với một hub:
+        {
+            "hub_id": int,
+            "hub_name": str,
+            "arrival_offset_min": float,   # phút kể từ bây giờ
+            "weather": dict,               # evaluate_weather_safety result
+            "is_forecast": bool,           # True nếu là dự báo tương lai
+        }
+    """
+    if not hubs:
+        return []
+
+    results = []
+    cumulative_min = 0.0
+
+    # Fetch song song tất cả hubs
+    tasks = []
+    offsets = []
+
+    for i, hub in enumerate(hubs):
+        lat = float(hub.latitude or 0.0)
+        lng = float(hub.longitude or 0.0)
+        tasks.append(fetch_weather_at(lat, lng, offset_minutes=cumulative_min))
+        offsets.append(cumulative_min)
+
+        # Cộng thêm thời gian leg tiếp theo (nếu có)
+        if i < len(leg_durations_min):
+            cumulative_min += leg_durations_min[i]
+
+    weather_list = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for i, hub in enumerate(hubs):
+        raw = weather_list[i] if not isinstance(weather_list[i], Exception) else None
+        w_eval = evaluate_weather_safety(raw, altitude_m=altitude_m)
+        results.append({
+            "hub_id": hub.id,
+            "hub_name": hub.name,
+            "arrival_offset_min": round(offsets[i], 1),
+            "weather": w_eval,
+            "is_forecast": offsets[i] > 0,
+        })
+
+    return results
+
+
 def weather_to_override_dict(weather: Optional[WeatherData]) -> Optional[dict]:
     """Chuyển WeatherData thành dict tham số để truyền trực tiếp vào AI predict_flight_energy."""
     if not weather:

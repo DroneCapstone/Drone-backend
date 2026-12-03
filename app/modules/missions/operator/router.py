@@ -1068,7 +1068,7 @@ from app.modules.missions.models import Order, OrderStatus, PaymentStatus, Missi
 from app.modules.ai_predictions.models import AIPrediction
 from app.modules.ai_predictions.service import predict_flight_energy, haversine_distance, calculate_bearing_deg
 from app.modules.missions.technician.router import DRONE_BATTERY_COMPATIBILITY, get_compatible_battery_models
-from app.shared.weather import fetch_weather, weather_to_override_dict, evaluate_weather_safety
+from app.shared.weather import fetch_weather, weather_to_override_dict, evaluate_weather_safety, fetch_route_weather
 from app.shared.id_generator import generate_sequential_id
 from app.core.timezone import get_vn_naive_datetime
 from typing import Optional
@@ -3629,6 +3629,33 @@ async def compute_mission_routes_internal(
             risk = "HIGH"
         confidence_pct = 65 if route_weather_schema.is_bad_weather else (90 if risk == "LOW" else (85 if risk == "MEDIUM" else 75))
 
+        # ── Hub Weather Forecast theo thời gian bay tích lũy ─────────────────
+        hub_weather_forecast = None
+        try:
+            route_hubs = []
+            leg_durations = []
+            for idx_leg, leg in enumerate(legs_raw):
+                if idx_leg == 0:
+                    h_from = hub_dict.get(leg.get("from_hub_id"))
+                    if h_from:
+                        route_hubs.append(h_from)
+                h_to = hub_dict.get(leg.get("to_hub_id"))
+                if h_to:
+                    route_hubs.append(h_to)
+                # Tính duration cho leg này từ distance + speed
+                leg_dist_km = float(leg.get("distance_km") or 0.0)
+                leg_speed = float(d.get("flight_speed_mps") or 12.0)
+                leg_dur_min = (leg_dist_km * 1000.0) / max(leg_speed, 1.0) / 60.0
+                leg_durations.append(round(leg_dur_min, 1))
+            if route_hubs:
+                hub_weather_forecast = await fetch_route_weather(
+                    hubs=route_hubs,
+                    leg_durations_min=leg_durations,
+                    altitude_m=route_altitude,
+                )
+        except Exception as _wex:
+            pass  # Weather forecast không ảnh hưởng đến route planning
+
         schema = RouteOptionSchema(
             routeId=f"R-{order.id}-{k}",
             route_string=d["route_string"],
@@ -3700,6 +3727,7 @@ async def compute_mission_routes_internal(
             speed_profile_label=d.get("speed_profile_label"),
             weather=route_weather_schema,
             weather_summary=route_weather_schema.weather_summary,
+            hub_weather_forecast=hub_weather_forecast,
             shap_values=d.get("shap_values"),
             ai_explanation=d.get("ai_explanation"),
         )
