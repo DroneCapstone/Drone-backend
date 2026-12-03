@@ -2759,6 +2759,7 @@ async def compute_mission_routes_internal(
 
         diff_dist = round(tot_d - dist_direct, 2)
         diff_energy = round(tot_e - e_direct, 1)
+        cond_summary = " / ".join(cond_labels[:3]) if cond_labels else "Clear"
         wind_impact = (
             f"Favorable tailwind across {len(seg_pairs)} flight leg(s) (peak wind {max_leg_wind:.1f} m/s, {cond_summary}) "
             f"reduces propulsion load and saves {abs(shap_wind_tot):.1f} Wh along the corridor"
@@ -2784,7 +2785,6 @@ async def compute_mission_routes_internal(
         d_code = hub_dict[path[-1]].code or hub_dict[path[-1]].name
         mid_route_parts = [f"{hub_dict[nid].code or hub_dict[nid].name} (Battery Swap)" for nid in path[1:-1]]
         route_str = f"{' -> '.join([o_code] + mid_route_parts + [d_code])} ({profile_name} • {speed_kmh_int} km/h • Altitude {alt_int}m)"
-        cond_summary = " / ".join(cond_labels[:3]) if cond_labels else "Clear"
 
         relay_ai_explanation = {
             "flight_speed_mps": speed_mps,
