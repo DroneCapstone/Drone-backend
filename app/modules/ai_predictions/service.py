@@ -1,12 +1,17 @@
 import math
-import random
-from typing import Optional
-import pandas as pd
-import joblib
+import sys
 from pathlib import Path
-from datetime import datetime
+from typing import Optional
 
-# Global model and test set loaded once
+import joblib
+import numpy as np
+import pandas as pd
+
+# Đảm bảo rs_dependencies nằm trong sys.path để unpickle ModelBundle (CatBoost research model)
+RS_DEP_DIR = Path(__file__).parent / "rs_dependencies"
+if RS_DEP_DIR.exists() and str(RS_DEP_DIR) not in sys.path:
+    sys.path.insert(0, str(RS_DEP_DIR))
+
 MODEL_DIR = Path(__file__).parent / "models"
 if not MODEL_DIR.exists():
     MODEL_DIR = Path(__file__).parent / "model"
@@ -14,35 +19,44 @@ if not MODEL_DIR.exists():
 MODEL_PATH = MODEL_DIR / "dji_model.pkl"
 TEST_SET_PATH = MODEL_DIR / "weather_test_set.csv"
 
+MODEL_VERSION = "dji_only_catboost_fs_ops_env_v1"
+MODEL_METRICS_NOTE = "CatBoostRegressor (DJI_M100, FS_OPS_ENV 11 features, holdout R2=0.930, MAE=1.14 m/Wh, WMAPE=3.94%)"
+
 model_pipeline = None
+_model_load_error: Optional[str] = None
 try:
     if MODEL_PATH.exists():
         model_pipeline = joblib.load(MODEL_PATH)
-except Exception:
-    pass
+except Exception as exc:
+    _model_load_error = repr(exc)
+    model_pipeline = None
 
 df_weather = None
 try:
     if TEST_SET_PATH.exists():
         df_weather = pd.read_csv(TEST_SET_PATH)
         default_weather = {
-            'temperature_c': 25.0,
-            'humidity_pct': 70.0,
-            'avg_wind_speed': 5.0,
-            'wind_gust_ms': 6.0,
-            'wind_dir_deg': 180.0,
-            'pressure_hpa': 1012.0,
-            'cloud_cover_pct': 20.0
+            "temperature_c": 25.0,
+            "humidity_pct": 70.0,
+            "avg_wind_speed": 5.0,
+            "wind_gust_ms": 6.0,
+            "wind_dir_deg": 180.0,
+            "pressure_hpa": 1012.0,
+            "cloud_cover_pct": 20.0,
         }
         df_weather = df_weather.fillna(value=default_weather)
 except Exception:
     pass
 
+
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    R = 6371.0 
+    R = 6371.0
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    )
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
     return R * c
 
@@ -58,6 +72,7 @@ def calculate_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) ->
     x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
     return round((math.degrees(math.atan2(y, x)) + 360.0) % 360.0, 2)
 
+
 def _safe_float(val, default: float) -> float:
     if val is None or pd.isna(val):
         return default
@@ -66,6 +81,83 @@ def _safe_float(val, default: float) -> float:
         return default if math.isnan(f) else f
     except (ValueError, TypeError):
         return default
+
+
+def _estimate_dew_point_c(temp_c: float, humidity_pct: float) -> float:
+    """Magnus formula fallback when dew_point_c is not supplied."""
+    rh = max(1.0, min(100.0, float(humidity_pct)))
+    a, b = 17.625, 243.04
+    gamma = math.log(rh / 100.0) + (a * temp_c) / (b + temp_c)
+    return round((b * gamma) / (a - gamma), 2)
+
+
+def _compute_catboost_treeshap(model_features: dict) -> Optional[dict]:
+    """
+    Chạy suy luận trực tiếp trên CatBoostRegressor (`dji_model.pkl`) và tính
+    Exact TreeSHAP (`get_feature_importance(type='ShapValues')`).
+    Target gốc của model nghiên cứu là `energy_efficiency` (m/Wh).
+    """
+    if model_pipeline is None or not hasattr(model_pipeline, "model") or not hasattr(model_pipeline, "transform"):
+        return None
+    try:
+        from catboost import Pool
+
+        feat_names = list(getattr(model_pipeline, "features", list(model_features.keys())))
+        df_row = pd.DataFrame([{k: model_features.get(k) for k in feat_names}])
+        X_proc = model_pipeline.transform(df_row)
+        pred_eff = float(model_pipeline.model.predict(X_proc)[0])
+        if math.isnan(pred_eff) or pred_eff <= 0.5:
+            return None
+
+        shap_row = model_pipeline.model.get_feature_importance(Pool(X_proc), type="ShapValues")[0]
+        base_eff = float(shap_row[-1])
+        phi_eff = {feat: float(val) for feat, val in zip(feat_names, shap_row[:-1])}
+        return {
+            "pred_eff": pred_eff,
+            "base_eff": base_eff,
+            "phi_eff": phi_eff,
+            "features": feat_names,
+        }
+    except Exception:
+        return None
+
+
+_FEATURE_LABELS = {
+    "speed": "Flight Speed",
+    "altitude": "Flight Altitude",
+    "payload": "Cargo Payload",
+    "temperature_c": "Ambient Temperature",
+    "dew_point_c": "Dew Point",
+    "humidity_pct": "Relative Humidity",
+    "wind_speed_ms": "Wind Speed",
+    "wind_gust_ms": "Wind Gust",
+    "wind_dir_deg": "Wind Direction",
+    "precipitation_mm": "Precipitation",
+    "pressure_hpa": "Atmospheric Pressure",
+}
+
+
+def _format_feature_value(feat: str, val: float, rel_angle: float) -> str:
+    if feat == "speed":
+        return f"{val:.1f} m/s ({val * 3.6:.1f} km/h)"
+    if feat == "altitude":
+        return f"{val:.0f} m"
+    if feat == "payload":
+        return f"{val:.2f} kg"
+    if feat in ("temperature_c", "dew_point_c"):
+        return f"{val:.1f} °C"
+    if feat == "humidity_pct":
+        return f"{val:.0f}%"
+    if feat in ("wind_speed_ms", "wind_gust_ms"):
+        return f"{val:.1f} m/s"
+    if feat == "wind_dir_deg":
+        return f"{val:.0f}° (relative wind angle {rel_angle:.0f}°)"
+    if feat == "precipitation_mm":
+        return f"{val:.2f} mm"
+    if feat == "pressure_hpa":
+        return f"{val:.1f} hPa"
+    return f"{val:.2f}"
+
 
 def predict_flight_energy(
     distance_km: float,
@@ -76,259 +168,268 @@ def predict_flight_energy(
     bearing_deg: Optional[float] = None,
 ) -> dict:
     """
-    [Core AI Service] Dự đoán tiêu thụ năng lượng của Drone (Deterministic & Physics-informed XAI SHAP).
-    Hỗ trợ nhận `weather_override` từ dữ liệu thời tiết real-time Open-Meteo thay cho mẫu CSV tĩnh.
-    Đảm bảo cùng một bộ tham số (distance_km, payload_weight, speed, altitude, weather) luôn trả về
-    chính xác cùng một giá trị energy_wh giữa Operator Analyze, Create Mission và Flight Simulator.
+    [Core AI Service] Dự đoán tiêu thụ năng lượng của Drone bằng mô hình nghiên cứu thật
+    (`dji_model.pkl` — CatBoostRegressor, FS_OPS_ENV 11 features, target `energy_efficiency` m/Wh)
+    kết hợp Exact TreeSHAP cộng tính (`base_value + sum(shap_values) == energy_wh`).
     """
     dist_km = max(0.05, float(distance_km or 0.0))
+    dist_m = dist_km * 1000.0
     payload_kg = max(0.0, float(payload_weight or 0.0))
     safe_speed = max(1.0, float(speed or 10.0))
     safe_alt = max(10.0, float(altitude or 50.0))
 
     precip = 0.0
+    dew_point = None
     if weather_override and isinstance(weather_override, dict):
-        temp = _safe_float(weather_override.get('temperature_c') if weather_override.get('temperature_c') is not None else weather_override.get('temperature'), 26.0)
-        hum = _safe_float(weather_override.get('humidity_pct') if weather_override.get('humidity_pct') is not None else weather_override.get('humidity'), 70.0)
-        base_wind = _safe_float(weather_override.get('avg_wind_speed') if weather_override.get('avg_wind_speed') is not None else weather_override.get('wind_speed'), 4.5)
-        base_gust = _safe_float(weather_override.get('wind_gust_ms') if weather_override.get('wind_gust_ms') is not None else weather_override.get('wind_gust'), base_wind + 1.5)
-        wind_dir = _safe_float(weather_override.get('wind_dir_deg') if weather_override.get('wind_dir_deg') is not None else weather_override.get('wind_direction'), 180.0)
-        press = _safe_float(weather_override.get('pressure_hpa') if weather_override.get('pressure_hpa') is not None else weather_override.get('pressure'), 1012.0)
-        cloud = _safe_float(weather_override.get('cloud_cover_pct') if weather_override.get('cloud_cover_pct') is not None else weather_override.get('cloud_cover'), 20.0)
-        precip = _safe_float(weather_override.get('precipitation_mm') if weather_override.get('precipitation_mm') is not None else weather_override.get('precipitation'), 0.0)
+        temp = _safe_float(
+            weather_override.get("temperature_c")
+            if weather_override.get("temperature_c") is not None
+            else weather_override.get("temperature"),
+            26.0,
+        )
+        hum = _safe_float(
+            weather_override.get("humidity_pct")
+            if weather_override.get("humidity_pct") is not None
+            else weather_override.get("humidity"),
+            70.0,
+        )
+        base_wind = _safe_float(
+            weather_override.get("wind_speed_ms")
+            if weather_override.get("wind_speed_ms") is not None
+            else (
+                weather_override.get("avg_wind_speed")
+                if weather_override.get("avg_wind_speed") is not None
+                else weather_override.get("wind_speed")
+            ),
+            4.5,
+        )
+        base_gust = _safe_float(
+            weather_override.get("wind_gust_ms")
+            if weather_override.get("wind_gust_ms") is not None
+            else weather_override.get("wind_gust"),
+            base_wind + 1.5,
+        )
+        wind_dir = _safe_float(
+            weather_override.get("wind_dir_deg")
+            if weather_override.get("wind_dir_deg") is not None
+            else weather_override.get("wind_direction"),
+            180.0,
+        )
+        press = _safe_float(
+            weather_override.get("pressure_hpa")
+            if weather_override.get("pressure_hpa") is not None
+            else weather_override.get("pressure"),
+            1012.0,
+        )
+        cloud = _safe_float(
+            weather_override.get("cloud_cover_pct")
+            if weather_override.get("cloud_cover_pct") is not None
+            else weather_override.get("cloud_cover"),
+            20.0,
+        )
+        precip = _safe_float(
+            weather_override.get("precipitation_mm")
+            if weather_override.get("precipitation_mm") is not None
+            else weather_override.get("precipitation"),
+            0.0,
+        )
+        if weather_override.get("dew_point_c") is not None:
+            dew_point = _safe_float(weather_override.get("dew_point_c"), _estimate_dew_point_c(temp, hum))
+        elif weather_override.get("dew_point") is not None:
+            dew_point = _safe_float(weather_override.get("dew_point"), _estimate_dew_point_c(temp, hum))
     elif df_weather is not None and not df_weather.empty:
-        # Sử dụng mẫu thời tiết chuẩn xác định (deterministic) từ tập test nếu không có weather_override
         row_idx = int(round(dist_km * 10 + payload_kg * 3)) % len(df_weather)
         weather_sample = df_weather.iloc[row_idx]
-        temp = _safe_float(weather_sample.get('temperature_c'), 26.0)
-        hum = _safe_float(weather_sample.get('humidity_pct'), 70.0)
-        base_wind = _safe_float(weather_sample.get('avg_wind_speed'), 4.5)
-        base_gust = _safe_float(weather_sample.get('wind_gust_ms'), 6.0)
-        wind_dir = _safe_float(weather_sample.get('wind_dir_deg'), 180.0)
-        press = _safe_float(weather_sample.get('pressure_hpa'), 1012.0)
-        cloud = _safe_float(weather_sample.get('cloud_cover_pct'), 20.0)
+        temp = _safe_float(weather_sample.get("temperature_c"), 26.0)
+        hum = _safe_float(weather_sample.get("humidity_pct"), 70.0)
+        base_wind = _safe_float(weather_sample.get("avg_wind_speed"), 4.5)
+        base_gust = _safe_float(weather_sample.get("wind_gust_ms"), 6.0)
+        wind_dir = _safe_float(weather_sample.get("wind_dir_deg"), 180.0)
+        press = _safe_float(weather_sample.get("pressure_hpa"), 1012.0)
+        cloud = _safe_float(weather_sample.get("cloud_cover_pct"), 20.0)
     else:
         temp, hum, base_wind, base_gust, wind_dir, press, cloud = 26.0, 70.0, 4.5, 6.0, 180.0, 1012.0, 20.0
+
+    if dew_point is None:
+        dew_point = _estimate_dew_point_c(temp, hum)
 
     # Hiệu ứng đứt gió tầng cao (Wind Shear): ở độ cao >= 60m tốc độ gió tăng ~15%
     wind_mult = 1.15 if safe_alt >= 60.0 else 1.0
     wind_spd = round(base_wind * wind_mult, 2)
     wind_gust = round(base_gust * wind_mult, 2)
 
-    # Góc đón gió: ưu tiên phương vị địa lý thực giữa 2 Hub nếu được truyền vào, fallback xác định theo cự ly & tải trọng
+    # Góc đón gió chuẩn nghiên cứu: 0° = headwind, 90° = crosswind, 180° = tailwind
     if bearing_deg is not None:
         hub_bearing = float(bearing_deg) % 360.0
     else:
-        hub_bearing = float(int(round(dist_km * 45 + payload_kg * 15)) % 360)
-    rel_angle = abs(wind_dir - hub_bearing) % 360
-    if rel_angle > 180:
-        rel_angle = 360 - rel_angle
+        hub_bearing = 0.0
+    rel_angle = abs(wind_dir - hub_bearing) % 360.0
+    if rel_angle > 180.0:
+        rel_angle = 360.0 - rel_angle
+    rel_angle = round(rel_angle, 2)
+    headwind_comp = round(math.cos(math.radians(rel_angle)) * wind_spd, 2)
 
-    flight_dur_sec = (dist_km * 1000.0) / safe_speed
+    flight_dur_sec = dist_m / safe_speed
+    speed_kmh = round(safe_speed * 3.6, 1)
+
+    model_features = {
+        "speed": safe_speed,
+        "altitude": safe_alt,
+        "payload": payload_kg,
+        "temperature_c": temp,
+        "dew_point_c": dew_point,
+        "humidity_pct": hum,
+        "wind_speed_ms": wind_spd,
+        "wind_gust_ms": wind_gust,
+        "wind_dir_deg": wind_dir,
+        "precipitation_mm": precip,
+        "pressure_hpa": press,
+    }
 
     feature_dict = {
-        'speed': safe_speed,
-        'altitude': safe_alt,
-        'payload': payload_kg,
-        'flight_duration': flight_dur_sec,
-        'distance': dist_km * 1000.0,
-        'temperature_c': temp,
-        'humidity_pct': hum,
-        'avg_wind_speed': wind_spd,
-        'wind_gust_ms': wind_gust,
-        'wind_dir_deg': wind_dir,
-        'pressure_hpa': press,
-        'cloud_cover_pct': cloud,
-        'relative_wind_angle': rel_angle,
-        'planned_relative_wind_angle': rel_angle,
-        'planned_headwind_component': math.cos(math.radians(rel_angle)) * wind_spd,
-        'planned_crosswind_component': math.sin(math.radians(rel_angle)) * wind_spd
+        **model_features,
+        "flight_duration": flight_dur_sec,
+        "distance": dist_m,
+        "avg_wind_speed": wind_spd,
+        "cloud_cover_pct": cloud,
+        "relative_wind_angle": rel_angle,
+        "planned_relative_wind_angle": rel_angle,
+        "planned_headwind_component": headwind_comp,
+        "planned_crosswind_component": round(math.sin(math.radians(rel_angle)) * wind_spd, 2),
     }
 
-    # Bất biến năng lượng cơ sở (Physics-informed baseline)
-    # 1 km bay hành trình tiết kiệm (10 m/s ở 45m) tốn ~ 15 Wh + 2.2 Wh/kg tải trọng
-    base_eco_energy = max(1.2, dist_km * (15.0 + payload_kg * 2.2))
+    ml_out = _compute_catboost_treeshap(model_features)
 
-    # Khí động học Drone: Khi v > 10 m/s, lực cản tăng theo v^2, công suất P tăng theo v^3
-    if safe_speed > 10.0:
-        speed_factor = pow(safe_speed / 10.0, 1.8) - 1.0
-        shap_speed = round(base_eco_energy * speed_factor * 0.45, 2)
-    elif safe_speed < 10.0:
-        shap_speed = round(-base_eco_energy * 0.04, 2)
-    else:
-        shap_speed = 0.0
+    if ml_out is not None:
+        pred_eff = ml_out["pred_eff"]
+        base_eff = ml_out["base_eff"]
+        phi_eff = ml_out["phi_eff"]
 
-    # Tác động độ cao leo: Leo cao hơn 50m tiêu tốn thế năng và lực gió tầng cao
-    if safe_alt > 50.0:
-        shap_alt = round((safe_alt - 50.0) * 0.04 * dist_km, 2)
-    elif safe_alt < 50.0:
-        shap_alt = round(-(50.0 - safe_alt) * 0.02 * dist_km, 2)
-    else:
-        shap_alt = 0.0
+        base_energy_wh = round(dist_m / base_eff, 2)
+        energy_wh = round(dist_m / pred_eff, 2)
+        delta_eff = pred_eff - base_eff
+        delta_wh = energy_wh - base_energy_wh
 
-    shap_dist = round(dist_km * 15.0, 2)
-    shap_payload = round(dist_km * payload_kg * 2.2, 2)
-    headwind_comp = math.cos(math.radians(rel_angle)) * wind_spd
-    rain_drag = (precip * 0.25 * dist_km) if precip > 0.2 else 0.0
-    shap_wind = round(headwind_comp * 0.12 * dist_km + rain_drag, 2)
+        # Quy đổi tuyến tính bảo toàn tiên đề cộng tính Exact TreeSHAP từ m/Wh sang Wh:
+        # base_energy_wh + sum(phi_wh_i) == energy_wh
+        if abs(delta_eff) > 1e-9:
+            scale_wh_per_eff = delta_wh / delta_eff
+        else:
+            scale_wh_per_eff = -dist_m / (base_eff * base_eff)
 
-    raw_model_energy = None
-    if model_pipeline is not None:
-        try:
-            df_features = pd.DataFrame([feature_dict])
-            pred = model_pipeline.predict(df_features)[0]
-            raw_model_energy = float(pred)
-        except Exception:
-            raw_model_energy = None
+        shap_vals_wh = {feat: round(val * scale_wh_per_eff, 2) for feat, val in phi_eff.items()}
+        # Điều chỉnh sai số làm tròn <= 0.02 Wh trên đặc trưng có |SHAP| lớn nhất để giữ chính xác bất biến cộng tính
+        drift = round(energy_wh - (base_energy_wh + sum(shap_vals_wh.values())), 2)
+        if shap_vals_wh and drift != 0.0:
+            max_feat = max(shap_vals_wh.keys(), key=lambda k: abs(shap_vals_wh[k]))
+            shap_vals_wh[max_feat] = round(shap_vals_wh[max_feat] + drift, 2)
 
-    if raw_model_energy is not None and not math.isnan(raw_model_energy) and raw_model_energy > 0:
-        # Hòa trộn ML baseline với SHAP physics corrections
-        energy_wh = round(max(raw_model_energy + shap_speed + shap_alt, base_eco_energy + shap_speed + shap_alt + shap_wind), 2)
-    else:
-        energy_wh = round(base_eco_energy + shap_speed + shap_alt + shap_wind, 2)
+        prediction_method = "CatBoostRegressor_TreeSHAP"
+        feature_contributions = []
+        # Sắp xếp đặc trưng theo mức độ ảnh hưởng |SHAP| giảm dần để Operator dễ đọc
+        ordered_feats = sorted(ml_out["features"], key=lambda f: abs(shap_vals_wh[f]), reverse=True)
+        for feat in ordered_feats:
+            val_num = float(model_features[feat])
+            phi_e = phi_eff[feat]
+            phi_w = shap_vals_wh[feat]
+            direction_text = "increases energy demand" if phi_w > 0 else ("reduces energy demand" if phi_w < 0 else "has neutral energy impact")
+            extra_note = ""
+            if feat == "speed":
+                extra_note = (
+                    " (Note: this is the marginal TreeSHAP effect of cruise speed vs the training baseline, "
+                    "separate from altitude or route-length differences between routes.)"
+                )
+            elif feat in ("wind_speed_ms", "wind_gust_ms", "wind_dir_deg"):
+                extra_note = (
+                    f" (Relative wind angle {rel_angle:.0f}° where 0°=headwind, 180°=tailwind; "
+                    f"headwind component = cos({rel_angle:.0f}°) × {wind_spd:.1f} = {headwind_comp:.2f} m/s.)"
+                )
+            feature_contributions.append(
+                {
+                    "feature": feat,
+                    "label": _FEATURE_LABELS.get(feat, feat),
+                    "value": _format_feature_value(feat, val_num, rel_angle),
+                    "shap_contribution_wh": phi_w,
+                    "shap_contribution_m_per_wh": round(phi_e, 4),
+                    "impact": (
+                        f"TreeSHAP ({MODEL_VERSION}): {_FEATURE_LABELS.get(feat, feat)} = {_format_feature_value(feat, val_num, rel_angle)} "
+                        f"shifts predicted efficiency by {phi_e:+.3f} m/Wh, which {direction_text} by {phi_w:+.2f} Wh over {dist_km:.2f} km.{extra_note}"
+                    ),
+                }
+            )
 
-    shap_vals = {
-        'speed': shap_speed,
-        'altitude': shap_alt,
-        'distance': shap_dist,
-        'payload': shap_payload,
-        'relative_wind_angle': shap_wind
-    }
+        shap_sum_wh = round(sum(shap_vals_wh.values()), 2)
+        top_3 = ordered_feats[:3]
+        top_3_str = ", ".join(f"{_FEATURE_LABELS.get(f, f)} ({shap_vals_wh[f]:+.2f} Wh)" for f in top_3)
+        ai_explanation = {
+            "model_version": MODEL_VERSION,
+            "prediction_method": prediction_method,
+            "base_value_wh": base_energy_wh,
+            "base_efficiency_m_per_wh": round(base_eff, 3),
+            "predicted_efficiency_m_per_wh": round(pred_eff, 3),
+            "shap_sum_wh": shap_sum_wh,
+            "additivity_verified": abs((base_energy_wh + shap_sum_wh) - energy_wh) <= 0.02,
+            "flight_speed_mps": safe_speed,
+            "flight_speed_kmh": speed_kmh,
+            "flight_altitude_m": safe_alt,
+            "total_energy_wh": energy_wh,
+            "formula": (
+                f"Exact TreeSHAP: base_value({base_energy_wh:.2f} Wh @ {base_eff:.2f} m/Wh) "
+                f"+ sum(SHAP)({shap_sum_wh:+.2f} Wh) = {energy_wh:.2f} Wh ({pred_eff:.2f} m/Wh over {dist_km:.2f} km)"
+            ),
+            "feature_contributions": feature_contributions,
+            "legs_breakdown": [
+                {
+                    "leg": 1,
+                    "from_hub_code": "",
+                    "to_hub_code": "",
+                    "distance_km": round(dist_km, 2),
+                    "energy_wh": energy_wh,
+                    "speed_mps": safe_speed,
+                    "speed_kmh": speed_kmh,
+                    "action": f"Cruise flight {dist_km:.2f} km at {safe_speed:.1f} m/s (altitude {safe_alt:.0f}m, {pred_eff:.2f} m/Wh)",
+                }
+            ],
+            "summary": (
+                f"CatBoost research model ({MODEL_VERSION}) predicts {pred_eff:.2f} m/Wh efficiency "
+                f"(baseline {base_eff:.2f} m/Wh -> {base_energy_wh:.2f} Wh) for {dist_km:.2f} km with {payload_kg:.2f} kg payload "
+                f"at {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h) and {safe_alt:.0f}m altitude. "
+                f"Exact TreeSHAP additivity: {base_energy_wh:.2f} + ({shap_sum_wh:+.2f}) = {energy_wh:.2f} Wh. "
+                f"Top drivers: {top_3_str}."
+            ),
+        }
 
-    # Đóng gói AI Explanation
-    base_energy_label = round(shap_dist + shap_payload, 1)
-    speed_kmh = round(safe_speed * 3.6, 1)
-    eco_speed_kmh = 36.0  # 10 m/s baseline
+        return {
+            "energy_wh": energy_wh,
+            "base_value": base_energy_wh,
+            "model_version": MODEL_VERSION,
+            "prediction_method": prediction_method,
+            "predicted_efficiency_m_per_wh": round(pred_eff, 3),
+            "base_efficiency_m_per_wh": round(base_eff, 3),
+            "shap_values": shap_vals_wh,
+            "features": feature_dict,
+            "ai_explanation": ai_explanation,
+        }
 
-    if shap_speed > 0:
-        speed_factor_pct = round((pow(safe_speed / 10.0, 1.8) - 1.0) * 0.45 * 100, 1)
-        speed_impact_desc = (
-            f"At {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h), aerodynamic drag scales as v^2 and propulsion power as v^3. "
-            f"Compared to Eco baseline (10.0 m/s / 36.0 km/h), the speed increase factor is "
-            f"(({safe_speed:.1f}/10.0)^1.8 - 1.0) × 45% = +{speed_factor_pct}% extra energy on top of baseline {base_energy_label:.1f} Wh. "
-            f"Result: +{shap_speed:.1f} Wh added to reach the destination faster."
-        )
-    elif shap_speed < 0:
-        speed_impact_desc = (
-            f"Flying at {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h) is below the Eco baseline (10.0 m/s). "
-            f"Lower speed reduces aerodynamic drag (drag ∝ v²), saving approximately 4% of baseline energy. "
-            f"Formula: -4% × {base_energy_label:.1f} Wh = {shap_speed:.1f} Wh saved, extending battery reserve for safety margin."
-        )
-    else:
-        speed_impact_desc = (
-            f"Flying at exactly 10.0 m/s (36.0 km/h) — the energy-optimal Eco cruise speed. "
-            f"At this speed, aerodynamic drag penalty is minimized and lift efficiency is maximized. "
-            f"Speed contribution: 0.0 Wh (no excess drag compared to baseline)."
-        )
-
-    if shap_wind < 0:
-        headwind_wh = round(abs(headwind_comp) * 0.12 * dist_km, 2)
-        wind_impact_desc = (
-            f"Wind: {wind_spd:.1f} m/s (gusts {wind_gust:.1f} m/s), bearing angle {rel_angle:.0f}° relative to flight path. "
-            f"cos({rel_angle:.0f}°) = {math.cos(math.radians(rel_angle)):.2f} → headwind component = {headwind_comp:.2f} m/s. "
-            f"Since headwind < 0, this is a tailwind — reduces propulsion drag. "
-            f"Formula: {headwind_comp:.2f} × 0.12 × {dist_km:.2f} km = {shap_wind:.1f} Wh saved. "
-            f"Temperature {temp:.1f}°C, humidity {hum:.0f}% (affects air density, already factored into wind model)."
-        )
-    elif shap_wind > 0:
-        rain_note = f" Rain drag: {precip:.1f} mm × 0.25 × {dist_km:.2f} km = +{rain_drag:.2f} Wh." if precip > 0.2 else ""
-        wind_impact_desc = (
-            f"Wind: {wind_spd:.1f} m/s (gusts {wind_gust:.1f} m/s), bearing angle {rel_angle:.0f}° relative to flight path. "
-            f"cos({rel_angle:.0f}°) = {math.cos(math.radians(rel_angle)):.2f} → headwind component = {headwind_comp:.2f} m/s. "
-            f"Formula: {headwind_comp:.2f} × 0.12 × {dist_km:.2f} km = +{round(headwind_comp * 0.12 * dist_km, 2):.2f} Wh.{rain_note} "
-            f"Total wind penalty: +{shap_wind:.1f} Wh. "
-            f"Temperature {temp:.1f}°C, humidity {hum:.0f}%."
-        )
-    else:
-        wind_impact_desc = (
-            f"Wind: {wind_spd:.1f} m/s at {rel_angle:.0f}° relative angle. "
-            f"cos({rel_angle:.0f}°) ≈ 0 → headwind component ≈ 0 m/s (pure crosswind, no net drag/assist). "
-            f"Wind contribution: 0.0 Wh."
-        )
-
-    dist_impact_desc = (
-        f"Baseline energy rate: 15.0 Wh/km (physics-informed constant for DJI-class drone at Eco cruise). "
-        f"Formula: {dist_km:.2f} km × 15.0 Wh/km = {shap_dist:.1f} Wh. "
-        f"This covers hover thrust, overcoming gravity, and aerodynamic profile drag over the full route length."
-    )
-
-    payload_impact_desc = (
-        f"Carrying {payload_kg:.2f} kg adds extra lift force proportional to weight × distance. "
-        f"Formula: {dist_km:.2f} km × {payload_kg:.2f} kg × 2.2 Wh/(kg·km) = +{shap_payload:.1f} Wh. "
-        f"The 2.2 Wh/(kg·km) coefficient is derived from motor power curve measurements at Eco cruise speed. "
-        + (f"If payload were 0 kg, this route would save {shap_payload:.1f} Wh (total would be ~{round(energy_wh - shap_payload, 1):.1f} Wh)." if payload_kg > 0 else "")
-    )
-
-    if safe_alt > 50.0:
-        alt_impact_desc = (
-            f"Flying at {safe_alt:.0f}m (above 50m baseline). Each meter above 50m adds climb energy and upper-air wind shear. "
-            f"Formula: ({safe_alt:.0f} - 50) × 0.04 Wh/m × {dist_km:.2f} km = +{shap_alt:.1f} Wh. "
-            f"At {safe_alt:.0f}m, wind speed is ~{wind_mult*100-100:.0f}% higher than ground level (wind shear effect)."
-        )
-    elif safe_alt < 50.0:
-        alt_impact_desc = (
-            f"Flying at {safe_alt:.0f}m (below 50m baseline). Lower altitude reduces climb energy and avoids upper-air wind shear. "
-            f"Formula: -(50 - {safe_alt:.0f}) × 0.02 Wh/m × {dist_km:.2f} km = {shap_alt:.1f} Wh saved. "
-            f"Trade-off: lower altitude may require more obstacle avoidance maneuvers in urban areas."
-        )
-    else:
-        alt_impact_desc = (
-            f"Flying at exactly 50m — the standard urban airspace altitude (QCVN compliant). "
-            f"No altitude penalty or saving. This is the reference baseline for altitude SHAP calculation."
-        )
-
+    # Fallback an toàn chỉ khi không nạp được file model (vẫn giữ tính cộng tính base_value + sum(SHAP) == energy_wh)
+    fallback_eff = 33.0
+    base_energy_wh = round(dist_m / fallback_eff, 2)
+    energy_wh = base_energy_wh
+    shap_vals_fallback = {k: 0.0 for k in model_features}
     ai_explanation = {
+        "model_version": f"{MODEL_VERSION}_fallback",
+        "prediction_method": "Fallback_Constant_Efficiency",
+        "base_value_wh": base_energy_wh,
+        "base_efficiency_m_per_wh": fallback_eff,
+        "predicted_efficiency_m_per_wh": fallback_eff,
+        "shap_sum_wh": 0.0,
+        "additivity_verified": True,
         "flight_speed_mps": safe_speed,
-        "flight_speed_kmh": round(safe_speed * 3.6, 1),
+        "flight_speed_kmh": speed_kmh,
         "flight_altitude_m": safe_alt,
         "total_energy_wh": energy_wh,
-        "formula": f"Total = distance({shap_dist:.1f}) + payload({shap_payload:.1f}) + speed({shap_speed:+.1f}) + altitude({shap_alt:+.1f}) + wind({shap_wind:+.1f}) = {energy_wh:.1f} Wh",
-        "feature_contributions": [
-            {
-                "feature": "distance",
-                "label": "Route Distance",
-                "value": f"{dist_km:.2f} km",
-                "shap_contribution_wh": shap_dist,
-                "formula": f"{dist_km:.2f} km × 15.0 Wh/km = {shap_dist:.1f} Wh",
-                "impact": dist_impact_desc,
-            },
-            {
-                "feature": "payload",
-                "label": "Cargo Payload",
-                "value": f"{payload_kg:.2f} kg",
-                "shap_contribution_wh": shap_payload,
-                "formula": f"{dist_km:.2f} km × {payload_kg:.2f} kg × 2.2 Wh/(kg·km) = {shap_payload:.1f} Wh",
-                "impact": payload_impact_desc,
-            },
-            {
-                "feature": "speed",
-                "label": "Flight Speed",
-                "value": f"{safe_speed:.1f} m/s ({speed_kmh:.1f} km/h)",
-                "shap_contribution_wh": shap_speed,
-                "formula": f"(({safe_speed:.1f}/10.0)^1.8 - 1.0) × 45% × {base_energy_label:.1f} Wh = {shap_speed:+.1f} Wh",
-                "impact": speed_impact_desc,
-            },
-            {
-                "feature": "altitude",
-                "label": "Flight Altitude",
-                "value": f"{safe_alt:.0f} m",
-                "shap_contribution_wh": shap_alt,
-                "formula": (
-                    f"({safe_alt:.0f} - 50) × 0.04 × {dist_km:.2f} = {shap_alt:+.1f} Wh"
-                    if safe_alt != 50.0
-                    else "Altitude = 50m baseline → 0.0 Wh"
-                ),
-                "impact": alt_impact_desc,
-            },
-            {
-                "feature": "wind",
-                "label": "Wind Effect",
-                "value": f"{wind_spd:.1f} m/s @ {rel_angle:.0f}° ({temp:.1f}°C, {hum:.0f}% humidity)",
-                "shap_contribution_wh": shap_wind,
-                "formula": f"cos({rel_angle:.0f}°) × {wind_spd:.1f} m/s × 0.12 × {dist_km:.2f} km = {shap_wind:+.1f} Wh",
-                "impact": wind_impact_desc,
-            },
-        ],
+        "formula": f"Fallback: {dist_m:.0f} m / {fallback_eff:.1f} m/Wh = {energy_wh:.2f} Wh (model load error: {_model_load_error})",
+        "feature_contributions": [],
         "legs_breakdown": [
             {
                 "leg": 1,
@@ -337,26 +438,20 @@ def predict_flight_energy(
                 "distance_km": round(dist_km, 2),
                 "energy_wh": energy_wh,
                 "speed_mps": safe_speed,
-                "speed_kmh": round(safe_speed * 3.6, 1),
+                "speed_kmh": speed_kmh,
                 "action": f"Cruise flight {dist_km:.2f} km at {safe_speed:.1f} m/s (altitude {safe_alt:.0f}m)",
             }
         ],
-        "summary": (
-            f"Route: {dist_km:.2f} km | Payload: {payload_kg:.2f} kg | Speed: {safe_speed:.1f} m/s ({speed_kmh:.1f} km/h) | Altitude: {safe_alt:.0f}m\n"
-            f"Energy breakdown: "
-            f"distance {shap_dist:.1f} Wh ({dist_km:.2f} km × 15.0 Wh/km) "
-            f"+ payload {shap_payload:.1f} Wh ({payload_kg:.2f} kg × {dist_km:.2f} km × 2.2 Wh/kg/km) "
-            f"+ speed {shap_speed:+.1f} Wh (v={safe_speed:.1f} m/s, {'above' if safe_speed > 10 else 'below'} 10.0 m/s Eco baseline, drag ∝ v^2) "
-            f"+ altitude {shap_alt:+.1f} Wh ({safe_alt:.0f}m vs 50m baseline) "
-            f"+ wind {shap_wind:+.1f} Wh (headwind component {headwind_comp:.2f} m/s at {rel_angle:.0f}°) "
-            f"= {energy_wh:.1f} Wh total. "
-            f"Battery safety reserve after landing: estimated {max(0, 100 - round(energy_wh / max(dist_km * 2, 1), 0)):.0f}%+ depending on drone capacity."
-        )
+        "summary": f"Fallback efficiency estimate ({fallback_eff:.1f} m/Wh): {energy_wh:.2f} Wh over {dist_km:.2f} km.",
     }
-
     return {
         "energy_wh": energy_wh,
-        "shap_values": shap_vals,
+        "base_value": base_energy_wh,
+        "model_version": f"{MODEL_VERSION}_fallback",
+        "prediction_method": "Fallback_Constant_Efficiency",
+        "predicted_efficiency_m_per_wh": fallback_eff,
+        "base_efficiency_m_per_wh": fallback_eff,
+        "shap_values": shap_vals_fallback,
         "features": feature_dict,
-        "ai_explanation": ai_explanation
+        "ai_explanation": ai_explanation,
     }

@@ -1991,7 +1991,7 @@ def _populate_route_presentation_fields(
         if s.routeId == rec_schema.routeId:
             difference_summary = "AI Recommended baseline route"
             if strategy_code == "ECO":
-                differentiator_tag = f"{spd_kmh} km/h • {alt_m}m • Lowest balanced energy ({s.remainingBatteryPct}% reserve)"
+                differentiator_tag = f"{spd_kmh} km/h • {alt_m}m • Energy-balanced profile ({s.remainingBatteryPct}% reserve)"
             elif strategy_code == "FAST":
                 differentiator_tag = f"{spd_kmh} km/h • {alt_m}m • Fastest delivery ({s.remainingBatteryPct}% reserve)"
             elif strategy_code == "SAFE":
@@ -2666,11 +2666,10 @@ async def compute_mission_routes_internal(
         leg_energies = []
         tot_d = 0.0
         tot_e = 0.0
-        shap_speed_tot = 0.0
-        shap_dist_tot = 0.0
-        shap_payload_tot = 0.0
-        shap_wind_tot = 0.0
-        shap_alt_tot = 0.0
+        tot_base_wh = 0.0
+        aggregated_shap_raw: dict[str, float] = {}
+        leg_model_version = None
+        leg_pred_method = None
         max_leg_wind = 0.0
         cond_labels: list[str] = []
         route_has_bad_weather = False
@@ -2694,13 +2693,15 @@ async def compute_mission_routes_internal(
             leg_energies.append(e_leg)
             tot_d += d_leg
             tot_e += e_leg
+            tot_base_wh += float(pred_leg.get("base_value") or e_leg)
+            if not leg_model_version and pred_leg.get("model_version"):
+                leg_model_version = pred_leg.get("model_version")
+            if not leg_pred_method and pred_leg.get("prediction_method"):
+                leg_pred_method = pred_leg.get("prediction_method")
 
             s_leg = pred_leg.get("shap_values") or {}
-            shap_speed_tot += float(s_leg.get("speed", 0.0))
-            shap_dist_tot += float(s_leg.get("distance", 0.0))
-            shap_payload_tot += float(s_leg.get("payload", 0.0))
-            shap_wind_tot += float(s_leg.get("relative_wind_angle", 0.0))
-            shap_alt_tot += float(s_leg.get("altitude", 0.0))
+            for sk, sv in s_leg.items():
+                aggregated_shap_raw[sk] = aggregated_shap_raw.get(sk, 0.0) + float(sv)
 
             max_leg_wind = max(max_leg_wind, float(w_eval.get("wind_speed_ms") or 0.0))
             if w_eval.get("condition_label") and w_eval["condition_label"] not in cond_labels:
@@ -2739,46 +2740,21 @@ async def compute_mission_routes_internal(
 
             if i < len(seg_pairs) - 1:
                 relay_labels.append(
-                    f"{h2.name} (Uses {e_leg:.1f}Wh) - Insufficient safe battery range / stock for relay"
+                    f"{h2.name} (Uses {e_leg:.1f}Wh) - Exceeds 80% maximum battery consumption limit or lacks swap stock"
                     if is_fallback
                     else f"{h2.name} (Uses {e_leg:.1f}Wh)"
                 )
 
-        shap_speed_tot = round(shap_speed_tot, 2)
-        shap_dist_tot = round(shap_dist_tot, 2)
-        shap_payload_tot = round(shap_payload_tot, 2)
-        shap_wind_tot = round(shap_wind_tot, 2)
-        shap_alt_tot = round(shap_alt_tot, 2)
-        aggregated_shap = {
-            "speed": shap_speed_tot,
-            "distance": shap_dist_tot,
-            "payload": shap_payload_tot,
-            "relative_wind_angle": shap_wind_tot,
-            "altitude": shap_alt_tot,
-        }
+        tot_e_rounded = round(tot_e, 2)
+        tot_base_rounded = round(tot_base_wh, 2)
+        aggregated_shap = {k: round(v, 2) for k, v in aggregated_shap_raw.items()}
+        drift = round(tot_e_rounded - (tot_base_rounded + sum(aggregated_shap.values())), 2)
+        if aggregated_shap and drift != 0.0:
+            max_k = max(aggregated_shap.keys(), key=lambda k: abs(aggregated_shap[k]))
+            aggregated_shap[max_k] = round(aggregated_shap[max_k] + drift, 2)
+        shap_sum_tot = round(sum(aggregated_shap.values()), 2)
 
-        diff_dist = round(tot_d - dist_direct, 2)
-        diff_energy = round(tot_e - e_direct, 1)
         cond_summary = " / ".join(cond_labels[:3]) if cond_labels else "Clear"
-        wind_impact = (
-            f"Favorable tailwind across {len(seg_pairs)} flight leg(s) (peak wind {max_leg_wind:.1f} m/s, {cond_summary}) "
-            f"reduces propulsion load and saves {abs(shap_wind_tot):.1f} Wh along the corridor"
-            if shap_wind_tot <= 0
-            else (
-                f"Opposing headwind/crosswind across {len(seg_pairs)} flight leg(s) (peak wind {max_leg_wind:.1f} m/s, {cond_summary}) "
-                f"increases aerodynamic drag and adds +{shap_wind_tot:.1f} Wh to total energy demand"
-            )
-        )
-        if shap_speed_tot > 0:
-            speed_impact = (
-                f"High-speed cruise ({speed_mps:.1f} m/s ~ {speed_kmh_int} km/h) adds +{shap_speed_tot:.1f} Wh due to aerodynamic drag while cutting transit time"
-            )
-        elif shap_speed_tot < 0:
-            speed_impact = (
-                f"Low-speed safety cruise ({speed_kmh_int} km/h) across all {len(seg_pairs)} legs reduces aerodynamic drag ({shap_speed_tot:.1f} Wh) for higher safety reserve"
-            )
-        else:
-            speed_impact = f"Cruising at energy-saving speed ({speed_kmh_int} km/h) across all {len(seg_pairs)} legs minimizes aerodynamic drag"
         mid_names = [hub_dict[nid].name for nid in path[1:-1]]
         mid_names_str = " -> ".join(mid_names)
         o_code = hub_dict[path[0]].code or hub_dict[path[0]].name
@@ -2786,65 +2762,50 @@ async def compute_mission_routes_internal(
         mid_route_parts = [f"{hub_dict[nid].code or hub_dict[nid].name} (Battery Swap)" for nid in path[1:-1]]
         route_str = f"{' -> '.join([o_code] + mid_route_parts + [d_code])} ({profile_name} • {speed_kmh_int} km/h • Altitude {alt_int}m)"
 
+        from app.modules.ai_predictions.service import _FEATURE_LABELS as _ML_FEAT_LABELS
+
+        ordered_relay_feats = sorted(aggregated_shap.keys(), key=lambda f: abs(aggregated_shap[f]), reverse=True)
+        relay_feature_contribs = [] if is_fallback else [
+            {
+                "feature": feat,
+                "label": _ML_FEAT_LABELS.get(feat, feat),
+                "value": f"Aggregated across {len(seg_pairs)} legs ({tot_d:.2f} km)",
+                "shap_contribution_wh": aggregated_shap[feat],
+                "impact": (
+                    f"Summed TreeSHAP ({leg_model_version or 'dji_only_catboost_fs_ops_env_v1'}) across {len(seg_pairs)} legs: "
+                    f"{_ML_FEAT_LABELS.get(feat, feat)} contributes {aggregated_shap[feat]:+.2f} Wh relative to baseline."
+                ),
+            }
+            for feat in ordered_relay_feats
+        ]
+        top3_relay = ", ".join(
+            f"{_ML_FEAT_LABELS.get(f, f)} ({aggregated_shap[f]:+.2f} Wh)" for f in ordered_relay_feats[:3]
+        )
+
         relay_ai_explanation = {
+            "model_version": leg_model_version or "dji_only_catboost_fs_ops_env_v1",
+            "prediction_method": leg_pred_method or "CatBoostRegressor_TreeSHAP",
+            "base_value_wh": tot_base_rounded,
+            "shap_sum_wh": shap_sum_tot,
+            "additivity_verified": abs((tot_base_rounded + shap_sum_tot) - tot_e_rounded) <= 0.02,
+            "formula": f"Exact TreeSHAP (summed over {len(seg_pairs)} legs): base_value({tot_base_rounded:.2f} Wh) + sum(SHAP)({shap_sum_tot:+.2f} Wh) = {tot_e_rounded:.2f} Wh",
             "flight_speed_mps": speed_mps,
             "flight_speed_kmh": speed_kmh,
             "flight_altitude_m": altitude_m,
-            "total_energy_wh": round(tot_e, 2),
-            "feature_contributions": [] if is_fallback else [
-                {
-                    "feature": "distance",
-                    "label": "Route Distance",
-                    "value": f"{tot_d:.2f} km ({len(seg_pairs)} legs via {mid_names_str})",
-                    "shap_contribution_wh": shap_dist_tot,
-                    "impact": f"Multi-hub corridor spans {tot_d:.2f} km (+{diff_dist:.2f} km vs direct line, {'+' if diff_energy >= 0 else ''}{diff_energy:.1f} Wh vs direct Eco baseline)",
-                },
-                {
-                    "feature": "payload",
-                    "label": "Cargo Payload",
-                    "value": f"{payload:.2f} kg",
-                    "shap_contribution_wh": shap_payload_tot,
-                    "impact": f"Carrying cargo payload over {tot_d:.2f} km adds +{shap_payload_tot:.1f} Wh consumption",
-                },
-                {
-                    "feature": "speed",
-                    "label": "Flight Speed",
-                    "value": f"{speed_mps:.1f} m/s ({speed_kmh:.1f} km/h)",
-                    "shap_contribution_wh": shap_speed_tot,
-                    "impact": speed_impact,
-                },
-                {
-                    "feature": "altitude",
-                    "label": "Flight Altitude",
-                    "value": f"{alt_int} m",
-                    "shap_contribution_wh": shap_alt_tot,
-                    "impact": (
-                        f"Higher cruise altitude ({alt_int}m) adds +{shap_alt_tot:.1f} Wh climb/wind-shear load"
-                        if shap_alt_tot > 0
-                        else f"Optimized cruise altitude ({alt_int}m) reduces climb energy and wind exposure ({shap_alt_tot:.1f} Wh)"
-                    ),
-                },
-                {
-                    "feature": "wind",
-                    "label": "Wind Effect",
-                    "value": f"Max {max_leg_wind:.1f} m/s ({cond_summary})",
-                    "shap_contribution_wh": shap_wind_tot,
-                    "impact": wind_impact,
-                },
-            ],
+            "total_energy_wh": tot_e_rounded,
+            "feature_contributions": relay_feature_contribs,
             "legs_breakdown": legs_breakdown,
             "summary": summary_override or (
                 f"Fallback relay route via {mid_names_str} covering {tot_d:.2f} km across {len(seg_pairs)} legs. "
-                f"Total predicted energy is {tot_e:.1f} Wh (distance {shap_dist_tot:.1f} Wh, payload {shap_payload_tot:+.1f} Wh, "
-                f"speed/altitude {round(shap_speed_tot + shap_alt_tot, 1):+.1f} Wh, wind {shap_wind_tot:+.1f} Wh under {cond_summary}), "
-                f"but at least one relay leg exceeds the 80% safe battery reserve or lacks compatible swap stock."
+                f"CatBoost TreeSHAP predicts {tot_e_rounded:.2f} Wh (base {tot_base_rounded:.2f} Wh + SHAP {shap_sum_tot:+.2f} Wh), "
+                f"but at least one relay leg exceeds the 80% maximum battery consumption limit (minimum 20% safety reserve required) or lacks compatible swap stock."
                 if is_fallback
                 else (
                     f"{profile_name} multi-hub route via {len(path) - 2} battery swap stop(s) ({mid_names_str}) covering {tot_d:.2f} km "
                     f"across {len(seg_pairs)} feasible legs at {speed_kmh_int} km/h and {alt_int}m altitude. "
-                    f"Distance & {payload:.2f} kg payload require {round(shap_dist_tot + shap_payload_tot, 1):.1f} Wh, "
-                    f"cruise profile adjusts {round(shap_speed_tot + shap_alt_tot, 1):+.1f} Wh, and weather ({cond_summary}, max {max_leg_wind:.1f} m/s) "
-                    f"contributes {shap_wind_tot:+.1f} Wh for a total predicted consumption of {tot_e:.1f} Wh."
+                    f"CatBoost TreeSHAP ({leg_model_version or 'dji_only_catboost_fs_ops_env_v1'}): "
+                    f"base_value {tot_base_rounded:.2f} Wh + sum(SHAP) {shap_sum_tot:+.2f} Wh = {tot_e_rounded:.2f} Wh. "
+                    f"Top drivers: {top3_relay} (weather: {cond_summary}, max {max_leg_wind:.1f} m/s)."
                 )
             ),
         }
@@ -3656,6 +3617,15 @@ async def compute_mission_routes_internal(
         except Exception as _wex:
             pass  # Weather forecast không ảnh hưởng đến route planning
 
+        ai_exp_enriched = copy.deepcopy(d.get("ai_explanation")) if isinstance(d.get("ai_explanation"), dict) else d.get("ai_explanation")
+        if isinstance(ai_exp_enriched, dict) and ai_exp_enriched.get("summary"):
+            reserve_note = (
+                f" Assigned battery consumption: {batt_pct}% "
+                f"(landing reserve: {rem_batt_pct}%, minimum 20% safety reserve required)."
+            )
+            if "landing reserve:" not in ai_exp_enriched["summary"]:
+                ai_exp_enriched["summary"] = ai_exp_enriched["summary"].rstrip() + reserve_note
+
         schema = RouteOptionSchema(
             routeId=f"R-{order.id}-{k}",
             route_string=d["route_string"],
@@ -3729,7 +3699,7 @@ async def compute_mission_routes_internal(
             weather_summary=route_weather_schema.weather_summary,
             hub_weather_forecast=hub_weather_forecast,
             shap_values=d.get("shap_values"),
-            ai_explanation=d.get("ai_explanation"),
+            ai_explanation=ai_exp_enriched,
         )
         d["_route_key"] = k
         d["_route_subtype"] = entry.get("type", "")
@@ -3855,7 +3825,7 @@ async def compute_mission_routes_internal(
                     intro = (
                         weather_avoided_note
                         if weather_avoided_note
-                        else "Primary routes (Energy Saver / Express Fast) cannot meet the 80% battery safety threshold or stock constraints. "
+                        else "Primary routes (Energy Saver / Express Fast) exceed the 80% maximum battery consumption limit (minimum 20% safety reserve required) or stock constraints. "
                     )
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {intro}"
@@ -3869,10 +3839,17 @@ async def compute_mission_routes_internal(
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended ({order_mode_val} Order • Express Fast Priority): "
                         f"{flight_mode_phrase} at high cruise speed ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m) in safe weather conditions, "
-                        f"reducing transit time to {s.predictedDurationMin} min (total {s.predictedEnergyWh:.1f} Wh, {diff_sign}{diff_wh:.1f} Wh vs Energy Saver, "
+                        f"reducing transit time to {s.predictedDurationMin} min (total {s.predictedEnergyWh:.1f} Wh; total route difference {diff_sign}{diff_wh:.1f} Wh vs Energy Saver "
+                        f"reflecting combined speed, altitude & wind-shear effects, separate from marginal Speed TreeSHAP alone; "
                         f"reserve {s.remainingBatteryPct}%). {s_bat_note}{swap_summary}{weather_note}"
                     ).strip()
                 else:
+                    min_all_e = min((r.predictedEnergyWh for r in routes_schemas if r.predictedEnergyWh is not None), default=s.predictedEnergyWh)
+                    energy_claim = (
+                        "achieves the lowest predicted energy consumption among candidate routes"
+                        if s.predictedEnergyWh <= min_all_e + 0.01
+                        else "delivers an energy-balanced primary corridor with shorter transit time and no unnecessary detour/swap"
+                    )
                     mode_reason = (
                         weather_avoided_note
                         if weather_avoided_note
@@ -3880,9 +3857,9 @@ async def compute_mission_routes_internal(
                     )
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}AI Recommended: {mode_reason}"
-                        f"SHAP analysis confirms {spd_mps:.1f} m/s cruise speed minimizes aerodynamic drag for the lowest battery consumption "
+                        f"CatBoost TreeSHAP analysis confirms this profile {energy_claim} "
                         f"(total {s.predictedEnergyWh:.1f} Wh, ~{s.batteryConsumptionPct}% max battery/leg, "
-                        f"reserve {s.remainingBatteryPct}%). {s_bat_note}{swap_summary}{weather_note}"
+                        f"reserve {s.remainingBatteryPct}% >= 20% minimum safety reserve). {s_bat_note}{swap_summary}{weather_note}"
                     ).strip()
             else:
                 s.recommended = False
@@ -3923,7 +3900,7 @@ async def compute_mission_routes_internal(
                 elif "ENG" in s.routeId:
                     s.reason = (
                         f"{opt_disp_prefix}{bad_weather_prefix}{flight_mode_phrase} Energy Saver route ({spd_mps:.1f} m/s ~ {spd_kmh} km/h • Altitude {alt_m}m): "
-                        f"Lowest energy consumption ({s.predictedEnergyWh:.1f} Wh, duration {s.predictedDurationMin} min, max leg {s.batteryConsumptionPct}%, reserve {s.remainingBatteryPct}%). "
+                        f"Energy-balanced primary profile ({s.predictedEnergyWh:.1f} Wh, duration {s.predictedDurationMin} min, max leg {s.batteryConsumptionPct}%, reserve {s.remainingBatteryPct}%). "
                         f"{s_bat_note}{swap_summary}{weather_note}"
                     ).strip()
                 elif "SHORT" in s.routeId:
