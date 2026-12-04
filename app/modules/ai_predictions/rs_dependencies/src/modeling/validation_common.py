@@ -33,9 +33,20 @@ from sklearn.model_selection import GroupKFold, ParameterGrid
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeRegressor
 
-from catboost import CatBoostRegressor
-from lightgbm import LGBMRegressor
-from xgboost import XGBRegressor
+try:
+    from catboost import CatBoostRegressor
+except ImportError:
+    CatBoostRegressor = None  # type: ignore
+
+try:
+    from lightgbm import LGBMRegressor
+except ImportError:
+    LGBMRegressor = None  # type: ignore
+
+try:
+    from xgboost import XGBRegressor
+except ImportError:
+    XGBRegressor = None  # type: ignore
 
 from config.experiment_config import CV_FOLDS, RANDOM_STATE, TEST_SIZE
 from config.multiuav_config import (

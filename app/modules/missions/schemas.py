@@ -118,6 +118,7 @@ class FeatureContributionSchema(BaseModel):
     label: str
     value: str
     shap_contribution_wh: float
+    shap_contribution_m_per_wh: Optional[float] = None
     impact: str
 
 
@@ -133,8 +134,17 @@ class LegBreakdownSchema(BaseModel):
 
 
 class AIExplanationSchema(BaseModel):
+    model_version: Optional[str] = None
+    prediction_method: Optional[str] = None
+    base_value_wh: Optional[float] = None
+    base_efficiency_m_per_wh: Optional[float] = None
+    predicted_efficiency_m_per_wh: Optional[float] = None
+    shap_sum_wh: Optional[float] = None
+    additivity_verified: Optional[bool] = None
+    formula: Optional[str] = None
     flight_speed_mps: float
     flight_speed_kmh: float
+    flight_altitude_m: Optional[float] = None
     total_energy_wh: float
     feature_contributions: list[FeatureContributionSchema] = []
     legs_breakdown: list[LegBreakdownSchema] = []
