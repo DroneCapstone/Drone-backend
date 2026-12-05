@@ -4258,6 +4258,7 @@ async def build_missions_response_list(
 
                 legs_detail.append(
                     RouteLegSchema(
+                        leg_id=leg.id,
                         from_hub_code=from_code,
                         to_hub_code=to_code,
                         distance_km=round(d, 2),
@@ -5364,19 +5365,11 @@ def _build_created_mission_response(
 
         legs_detail.append(
             RouteLegSchema(
+                leg_id=leg.id,
                 from_hub_code=from_code,
                 to_hub_code=to_code,
                 distance_km=round(d, 2),
                 sequence_no=leg.sequence_no or (idx + 1),
-                from_hub_id=leg.from_hub_id,
-                to_hub_id=leg.to_hub_id,
-                from_hub_name=h1.name if h1 else None,
-                to_hub_name=h2.name if h2 else None,
-                from_latitude=h1.latitude if h1 else None,
-                from_longitude=h1.longitude if h1 else None,
-                to_latitude=h2.latitude if h2 else None,
-                to_longitude=h2.longitude if h2 else None,
-                status="PENDING",
                 energy_wh=round(e, 2),
                 battery_id=leg_bat_id,
                 battery_serial=leg_bat_obj.serial_number if leg_bat_obj else None,
