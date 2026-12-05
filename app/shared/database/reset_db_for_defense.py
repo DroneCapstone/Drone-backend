@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 # Bảo vệ chống treo socket/DNS trên Windows (tuân thủ GEMINI.md)
-_WATCHDOG_SEC = float(os.getenv("RESET_DB_TIMEOUT_SEC", "60"))
+_WATCHDOG_SEC = float(os.getenv("RESET_DB_TIMEOUT_SEC", "120"))
 _wd = threading.Timer(
     _WATCHDOG_SEC,
     lambda: (print("\n[WATCHDOG_TIMEOUT] Quá thời gian chờ kết nối DB, tự thoát an toàn.", flush=True), os._exit(2)),
@@ -1010,23 +1010,232 @@ def _compute_demo_delivery_fee(
     return float(total), round(core_fee, 2), round(express_surcharge, 2)
 
 
+GOLDEN_BASELINE_PATH = SCRIPT_DIR / "defense_golden_baseline.json"
+
+
+def _adapt_pg_value(v: Any) -> Any:
+    """Chuyển dict/list sang JSON string để psycopg2.extras.execute_values ghi sạch vào cột json/jsonb."""
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return v
+
+
+def _restore_golden_baseline(conn) -> dict[str, Any]:
+    """
+    Khôi phục toàn bộ bảng transactional về trạng thái Golden Baseline sạch
+    (`defense_golden_baseline.json`, snapshot 2026-11-28 11:25 — 205 Drones, 211 Pin,
+    41 Orders, 27 Missions với 23/23 Completed đều có đủ telemetry_logs)
+    trong khi GIỮ NGUYÊN Master Data (`hubs`, `accounts`, `battery_model_catalog`,
+    `part_categories`, `hub_supplies`, `maintenance_schedules`, `saved_addresses`,
+    `parts_requests`, `replacement_requests`, `supply_transactions`) và `drones.image_url`.
+
+    Nhờ chạy bước này trước khi seed, lệnh `demo-stabilize` hoàn toàn IDEMPOTENT 100%:
+    chạy 1 lần hay 20 lần đều đưa DB về đúng 1 trạng thái sạch duy nhất.
+    """
+    if not GOLDEN_BASELINE_PATH.exists():
+        return {"baseline_restored": False, "reason": f"missing {GOLDEN_BASELINE_PATH.name}"}
+
+    from psycopg2.extras import execute_values
+
+    with GOLDEN_BASELINE_PATH.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+    tables_data: dict[str, dict[str, Any]] = payload.get("tables") or {}
+
+    existing_tables = {
+        r[0]
+        for r in conn.execute(
+            text("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
+        ).fetchall()
+    }
+    cols_by_table: dict[str, set[str]] = {}
+    for tbl, col in conn.execute(
+        text("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'")
+    ).fetchall():
+        cols_by_table.setdefault(tbl, set()).add(col)
+
+    # Bảo toàn `drones.image_url` đang có trên DB live
+    live_drone_images: dict[str, str] = {
+        str(r[0]): str(r[1])
+        for r in conn.execute(text("SELECT id, image_url FROM drones WHERE image_url IS NOT NULL")).fetchall()
+    }
+
+    # 1. Tháo khóa ngoại vòng trước khi xóa bảng transactional
+    conn.execute(text("UPDATE work_orders SET alert_id = NULL WHERE alert_id IS NOT NULL"))
+    conn.execute(text("UPDATE maintenance_alerts SET work_order_id = NULL WHERE work_order_id IS NOT NULL"))
+    conn.execute(text("UPDATE batteries SET drone_id = NULL, work_order_id = NULL"))
+
+    # 2. Xóa sạch dữ liệu transactional phát sinh theo thứ tự con -> cha
+    clear_order = [
+        "evidence_photos",
+        "delivery_ratings",
+        "telemetry_logs",
+        "ai_predictions",
+        "mission_legs",
+        "notifications",
+        "activity_logs",
+        "drone_daily_stats",
+        "maintenance_alerts",
+        "work_orders",
+        "incidents",
+        "missions",
+        "orders",
+    ]
+    for tbl in clear_order:
+        if tbl in existing_tables:
+            conn.execute(text(f'DELETE FROM "{tbl}"'))
+
+    # Xóa các viên pin seed phát sinh không nằm trong baseline (nhưng giữ pin đang gắn replacement_requests)
+    bat_tbl = tables_data.get("batteries") or {}
+    bat_cols = bat_tbl.get("columns") or []
+    bat_rows = bat_tbl.get("rows") or []
+    if "id" in bat_cols and bat_rows:
+        id_idx = bat_cols.index("id")
+        baseline_bat_ids = [str(r[id_idx]) for r in bat_rows]
+        conn.execute(
+            text("""
+                DELETE FROM batteries
+                WHERE NOT (id = ANY(:keep_ids))
+                  AND id NOT IN (
+                      SELECT damaged_item_id FROM replacement_requests WHERE damaged_item_id IS NOT NULL
+                      UNION
+                      SELECT supplied_item_id FROM replacement_requests WHERE supplied_item_id IS NOT NULL
+                  )
+            """),
+            {"keep_ids": baseline_bat_ids},
+        )
+
+    raw_cur = conn.connection.cursor()
+
+    def _table_rows_filtered(tbl_name: str, override_null_cols: set[str] | None = None) -> tuple[list[str], list[tuple[Any, ...]]]:
+        tinfo = tables_data.get(tbl_name) or {}
+        src_cols: list[str] = tinfo.get("columns") or []
+        src_rows: list[list[Any]] = tinfo.get("rows") or []
+        live_cols = cols_by_table.get(tbl_name, set())
+        keep_indices = [i for i, c in enumerate(src_cols) if c in live_cols]
+        out_cols = [src_cols[i] for i in keep_indices]
+        null_set = override_null_cols or set()
+        out_rows: list[tuple[Any, ...]] = []
+        for row in src_rows:
+            vals = []
+            for idx, col in zip(keep_indices, out_cols):
+                v = None if col in null_set else _adapt_pg_value(row[idx])
+                vals.append(v)
+            out_rows.append(tuple(vals))
+        return out_cols, out_rows
+
+    def _batch_insert(tbl_name: str, override_null_cols: set[str] | None = None) -> int:
+        if tbl_name not in existing_tables or tbl_name not in tables_data:
+            return 0
+        cols, rows = _table_rows_filtered(tbl_name, override_null_cols=override_null_cols)
+        if not cols or not rows:
+            return 0
+        col_sql = ", ".join(f'"{c}"' for c in cols)
+        execute_values(raw_cur, f'INSERT INTO "{tbl_name}" ({col_sql}) VALUES %s', rows, page_size=500)
+        return len(rows)
+
+    def _batch_upsert(tbl_name: str, pk_col: str = "id", override_null_cols: set[str] | None = None) -> int:
+        if tbl_name not in existing_tables or tbl_name not in tables_data:
+            return 0
+        cols, rows = _table_rows_filtered(tbl_name, override_null_cols=override_null_cols)
+        if not cols or not rows:
+            return 0
+        col_sql = ", ".join(f'"{c}"' for c in cols)
+        upd_cols = [c for c in cols if c != pk_col]
+        upd_sql = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in upd_cols)
+        sql = f'INSERT INTO "{tbl_name}" ({col_sql}) VALUES %s ON CONFLICT ("{pk_col}") DO UPDATE SET {upd_sql}'
+        execute_values(raw_cur, sql, rows, page_size=500)
+        return len(rows)
+
+    # 3. Khôi phục drones & batteries (chưa gắn work_order_id cho batteries)
+    restored_counts: dict[str, int] = {}
+    restored_counts["drones"] = _batch_upsert("drones", pk_col="id")
+    if live_drone_images:
+        execute_values(
+            raw_cur,
+            'UPDATE drones AS d SET image_url = v.img FROM (VALUES %s) AS v(id, img) WHERE d.id = v.id',
+            list(live_drone_images.items()),
+            page_size=500,
+        )
+    restored_counts["batteries"] = _batch_upsert("batteries", pk_col="id", override_null_cols={"work_order_id"})
+
+    # 4. Khôi phục bảng transactional theo thứ tự cha -> con
+    for tbl in ("orders", "missions", "mission_legs", "ai_predictions", "telemetry_logs", "incidents"):
+        restored_counts[tbl] = _batch_insert(tbl)
+
+    # work_orders (alert_id = NULL trước) -> maintenance_alerts -> cập nhật lại work_orders.alert_id & batteries.work_order_id
+    restored_counts["work_orders"] = _batch_insert("work_orders", override_null_cols={"alert_id"})
+    restored_counts["maintenance_alerts"] = _batch_insert("maintenance_alerts")
+
+    wo_info = tables_data.get("work_orders") or {}
+    wo_cols = wo_info.get("columns") or []
+    if "id" in wo_cols and "alert_id" in wo_cols:
+        i_id, i_aid = wo_cols.index("id"), wo_cols.index("alert_id")
+        wo_alert_pairs = [(r[i_id], r[i_aid]) for r in (wo_info.get("rows") or []) if r[i_aid] is not None]
+        if wo_alert_pairs:
+            execute_values(
+                raw_cur,
+                "UPDATE work_orders AS w SET alert_id = v.aid FROM (VALUES %s) AS v(id, aid) WHERE w.id = v.id",
+                wo_alert_pairs,
+                page_size=500,
+            )
+
+    if "id" in bat_cols and "work_order_id" in bat_cols:
+        i_id, i_wid = bat_cols.index("id"), bat_cols.index("work_order_id")
+        bat_wo_pairs = [(r[i_id], r[i_wid]) for r in bat_rows if r[i_wid] is not None]
+        if bat_wo_pairs:
+            execute_values(
+                raw_cur,
+                "UPDATE batteries AS b SET work_order_id = v.wid FROM (VALUES %s) AS v(id, wid) WHERE b.id = v.id",
+                bat_wo_pairs,
+                page_size=500,
+            )
+
+    for tbl in ("delivery_ratings", "drone_daily_stats", "activity_logs", "notifications"):
+        restored_counts[tbl] = _batch_insert(tbl)
+
+    # 5. Đồng bộ lại toàn bộ SERIAL/BIGSERIAL sequence sau khi restore ID gốc
+    for tbl in SERIAL_ID_TABLES:
+        if tbl not in existing_tables:
+            continue
+        seq_name = conn.execute(
+            text("SELECT pg_get_serial_sequence(:tbl, 'id')"), {"tbl": f"public.{tbl}"}
+        ).scalar()
+        if seq_name:
+            max_id = conn.execute(text(f'SELECT MAX(id) FROM "{tbl}"')).scalar()
+            if max_id is not None:
+                conn.execute(text("SELECT setval(:seq, :val, true)"), {"seq": seq_name, "val": int(max_id)})
+            else:
+                conn.execute(text("SELECT setval(:seq, 1, false)"), {"seq": seq_name})
+
+    return {
+        "baseline_restored": True,
+        "baseline_file": GOLDEN_BASELINE_PATH.name,
+        "baseline_orders": restored_counts.get("orders", 0),
+        "baseline_missions": restored_counts.get("missions", 0),
+        "baseline_telemetry_logs": restored_counts.get("telemetry_logs", 0),
+    }
+
+
 def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     """
-    Chế độ DEMO-STABILIZE (Mục 7):
-    Giữ nguyên toàn bộ dữ liệu ổn định hiện có (Master Data, 205 Drones, 211+ Pin, 23 missions hoàn thành,
-    ratings, work_orders, replacement_requests...), chỉ:
-      1. Xóa các đơn AT_HUB bị quá hạn (`estimated_window_end < now_vn`), sạc pin rảnh yếu, bổ sung hub_supplies.
-      2. Seed 5 đơn AT_HUB (PAID) mới còn hạn dài (gồm 2 đơn gộp Ben Thanh -> Thu Duc nằm dưới đơn EXPRESS demo).
-      3. Seed 4 viên pin mới chưa phân bổ (2x DJI DB2000, 1x Aurelia UltraPower 12S, 1x DJI TB48D) -> Added this week = 4.
-      4. Seed 3 đơn REFUNDED có đủ nguồn gốc & minh chứng Mục 6 (1 crash 100%, 1 WEATHER_SAFETY, 1 OPERATOR_DECISION).
-      5. Seed 2 mission Failed đã đóng kín (kèm Incident Closed, Alert Resolved, WorkOrder Completed, không khóa đội bay).
-      6. Seed 6 đơn CANCELLED đa dạng 5 lý do chuẩn BE để đủ 6 thanh trên Cancellation Statistics.
-      7. Bật cờ ARM_FIRST_FLIGHT_INCIDENT trong system_logs để chuyến bay demo đầu tiên tự động xảy ra incident.
+    Chế độ DEMO-STABILIZE (Golden Baseline + Idempotent Seed):
+    1. Khôi phục DB về Golden Baseline sạch (`defense_golden_baseline.json`: 205 Drones, 211 Pin,
+       41 Orders, 27 Missions với 23/23 Completed đều có đủ telemetry_logs) trong khi giữ nguyên Master Data & ảnh thật.
+    2. Cân bằng đội bay / pin & phân bổ % pin đa dạng (Ready 100% + Charging 18%–93%).
+    3. Xóa các đơn AT_HUB quá hạn, seed đúng 1 đơn AT_HUB phụ tại Relay Hub Nha Be (11 -> 12).
+    4. Seed 4 viên pin mới chưa phân bổ (Added this week = 4).
+    5. Seed 2 mission Failed đã đóng kín + 3 đơn REFUNDED (đều có đầy đủ telemetry_logs để Replay).
+    6. Seed 6 đơn CANCELLED đa dạng 5 lý do chuẩn BE.
+    7. Bật cờ ARM_FIRST_FLIGHT_INCIDENT trong system_logs cho chuyến bay demo đầu tiên.
     """
     import re
 
     now_tz = get_vn_datetime()
     stats: dict[str, Any] = {}
+
+    # ── 0. Khôi phục Golden Baseline trước khi seed (đảm bảo Idempotent 100%) ──
+    baseline_info = _restore_golden_baseline(conn)
+    stats.update(baseline_info)
 
     # ── Helper cấp ID không trùng theo ngày ────────────────────────────────────
     ord_seq_cache: dict[str, int] = {}
@@ -1126,9 +1335,9 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                     m.drone_id,
                     COALESCE(ml.to_hub_id, m.destination_hub_id) AS last_hub_id
                 FROM missions m
-                LEFT JOIN mission_legs ml ON ml.mission_id = m.id AND ml.status = 'Completed'
+                LEFT JOIN mission_legs ml ON ml.mission_id = m.id AND ml.status = 'COMPLETED'
                 WHERE m.drone_id IS NOT NULL
-                  AND m.status IN ('Completed', 'Incident Return', 'Failed')
+                  AND m.status IN ('Mission completed', 'Arrival completed', 'Incident return', 'Failed')
                   AND (m.arrived_at IS NOT NULL OR ml.to_hub_id IS NOT NULL OR m.destination_hub_id IS NOT NULL)
                 ORDER BY m.drone_id, COALESCE(m.arrived_at, m.end_time, m.scheduled_time) DESC NULLS LAST, ml.sequence_no DESC NULLS LAST
             )
@@ -1220,7 +1429,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                 FROM mission_legs ml
                 JOIN missions m ON m.id = ml.mission_id
                 WHERE ml.battery_id IS NOT NULL
-                  AND ml.status = 'Completed'
+                  AND ml.status = 'COMPLETED'
                   AND ml.to_hub_id IS NOT NULL
                 ORDER BY ml.battery_id, COALESCE(m.arrived_at, m.end_time, ml.updated_at, m.scheduled_time) DESC NULLS LAST, ml.sequence_no DESC
             )
@@ -1305,17 +1514,14 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     stats["reconciled_history_batteries"] = reconciled_bats
     stats["rebalanced_free_batteries"] = rebalanced_free_bats
 
-    # ── 1b. Xóa TOÀN BỘ đơn AT_HUB cũ không có mission đang chạy (tránh chèn lên trên đơn FE mới tạo) ──
+    # ── 1b. Xóa TOÀN BỘ đơn dở dang / quá hạn từ baseline (PENDING, AWAITING_DROP_OFF, AT_HUB)
+    #        kèm các mission Scheduled cũ của chúng để màn hình Operator/Tech sạch bóng Overdue ──
     stale_at_hub_ords = [
         r[0]
         for r in conn.execute(
             text("""
                 SELECT o.id FROM orders o
-                WHERE o.status = 'AT_HUB'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM missions m
-                      WHERE m.order_id = o.id AND m.status IN ('Scheduled', 'Flying')
-                  )
+                WHERE o.status IN ('PENDING', 'AWAITING_DROP_OFF', 'AT_HUB')
             """)
         ).fetchall()
     ]
@@ -1333,10 +1539,24 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
             conn.execute(text("DELETE FROM mission_legs WHERE mission_id = ANY(:mids)"), {"mids": ov_msns})
             conn.execute(text("UPDATE maintenance_alerts SET mission_id = NULL WHERE mission_id = ANY(:mids)"), {"mids": ov_msns})
             conn.execute(text("UPDATE incidents SET mission_id = NULL WHERE mission_id = ANY(:mids)"), {"mids": ov_msns})
+            conn.execute(text("UPDATE notifications SET mission_id = NULL WHERE mission_id = ANY(:mids)"), {"mids": ov_msns})
             conn.execute(text("DELETE FROM missions WHERE id = ANY(:mids)"), {"mids": ov_msns})
+            # Giải phóng pin & drone gắn với các mission Scheduled cũ vừa xóa
+            conn.execute(
+                text("""
+                    UPDATE batteries
+                    SET drone_id = NULL
+                    WHERE drone_id IS NOT NULL
+                      AND work_order_id IS NULL
+                      AND drone_id NOT IN (
+                          SELECT drone_id FROM missions
+                          WHERE drone_id IS NOT NULL AND status IN ('Scheduled', 'Flying')
+                      )
+                """)
+            )
         conn.execute(text("DELETE FROM delivery_ratings WHERE order_id = ANY(:oids)"), {"oids": stale_at_hub_ords})
         conn.execute(text("DELETE FROM orders WHERE id = ANY(:oids)"), {"oids": stale_at_hub_ords})
-    stats["deleted_stale_at_hub_orders"] = len(stale_at_hub_ords)
+    stats["deleted_stale_open_orders"] = len(stale_at_hub_ords)
     stats["deleted_stale_order_ids"] = stale_at_hub_ords
 
     # ── 1c. Phân bổ % pin đa dạng tại từng Hub (Ready 100%, Charging 18%-93%) mà không thiếu tài nguyên demo ──
@@ -2077,6 +2297,45 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                 "pat": t_base_tz + dt.timedelta(minutes=12),
             },
         )
+        # 7 điểm GPS telemetry dọc tuyến origin -> destination để Replay hoạt động đầy đủ cho cả Admin & Operator
+        w_info = rsp.get("weather") or {}
+        w_temp = float(w_info.get("temperature_c", 29.8))
+        w_hum = float(w_info.get("humidity_pct", 74.0))
+        w_wind = float(w_info.get("wind_speed_ms", 4.2))
+        w_gust = float(w_info.get("wind_gust_ms", 6.5))
+        w_rain = float(w_info.get("precipitation_mm", 0.0))
+        flight_span_sec = max(60.0, (t_arr - t_dep).total_seconds())
+        for frac, alt, spd, bpct, volt in [
+            (0.02, 22.0,  8.5, 99.0, 25.1),
+            (0.16, 42.0, 14.2, 94.0, 24.8),
+            (0.34, 48.0, 15.0, 88.0, 24.5),
+            (0.52, 46.0, 14.5, 82.0, 24.1),
+            (0.70, 40.0, 13.5, 77.0, 23.8),
+            (0.86, 26.0, 10.0, 72.0, 23.6),
+            (0.99,  4.0,  2.5, 68.0, 23.4),
+        ]:
+            lat_p = round(float(oh["latitude"]) + (float(dh["latitude"]) - float(oh["latitude"])) * frac, 6)
+            lng_p = round(float(oh["longitude"]) + (float(dh["longitude"]) - float(oh["longitude"])) * frac, 6)
+            ts_p = t_dep + dt.timedelta(seconds=round(flight_span_sec * frac))
+            conn.execute(
+                text("""
+                    INSERT INTO telemetry_logs (
+                        mission_id, timestamp, latitude, longitude, altitude, speed,
+                        battery_voltage, battery_pct, energy_consumed_wh, wind_speed,
+                        weather_temperature, weather_humidity, weather_wind_speed, weather_wind_gust, weather_precipitation
+                    ) VALUES (
+                        :mid, :ts, :lat, :lng, :alt, :spd,
+                        :volt, :bpct, :en, :wind,
+                        :temp, :hum, :wind, :gust, :rain
+                    )
+                """),
+                {
+                    "mid": mid, "ts": ts_p, "lat": lat_p, "lng": lng_p,
+                    "alt": alt, "spd": spd, "volt": volt, "bpct": bpct,
+                    "en": round(est_wh * frac, 2), "wind": w_wind,
+                    "temp": w_temp, "hum": w_hum, "gust": w_gust, "rain": w_rain,
+                },
+            )
         conn.execute(
             text("""
                 INSERT INTO activity_logs (
@@ -2427,11 +2686,27 @@ def run_reset(
         low_sup = conn.execute(
             text("SELECT COUNT(*) FROM hub_supplies WHERE quantity < min_stock_threshold")
         ).scalar()
+        missing_tel = conn.execute(
+            text("""
+                SELECT COUNT(*) FROM missions m
+                WHERE m.status IN ('Mission completed', 'Arrival completed', 'Failed', 'Incident return')
+                  AND (
+                      SELECT COUNT(DISTINCT t.timestamp)
+                      FROM telemetry_logs t
+                      WHERE t.mission_id = m.id
+                        AND t.latitude IS NOT NULL
+                        AND t.longitude IS NOT NULL
+                        AND t.timestamp IS NOT NULL
+                  ) < 2
+            """)
+        ).scalar()
 
     _print_summary_table(before_counts, after=after_counts, clear_tables=clear_tables if mode == "full" else [])
-    print(f"\n[HEALTH CHECK] drones={drone_breakdown} | low_supplies={low_sup}", flush=True)
+    print(f"\n[HEALTH CHECK] drones={drone_breakdown} | low_supplies={low_sup} | missing_telemetry={missing_tel}", flush=True)
     if low_sup:
         raise RuntimeError("Post-Reset Health Check phát hiện hub_supplies vẫn dưới ngưỡng!")
+    if mode == "demo-stabilize" and missing_tel:
+        raise RuntimeError(f"Post-Reset Health Check phát hiện {missing_tel} mission Completed/Failed bị thiếu telemetry!")
 
     if seeded_info:
         print(
