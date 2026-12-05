@@ -60,6 +60,21 @@ FAILED_MISSION_STATUS_STRINGS = {
 }
 
 
+async def _load_customer_names(db: AsyncSession, customer_ids) -> dict[str, str]:
+    """Batch-load tên khách hàng theo customer_id (1 query, tránh N+1)."""
+    from app.modules.auth.models import Account
+    ids = {str(c) for c in customer_ids if c}
+    if not ids:
+        return {}
+    rows = await db.execute(select(Account.id, Account.full_name).where(Account.id.in_(ids)))
+    return {str(r.id): (r.full_name or "").strip() for r in rows.all() if r.full_name}
+
+
+def _apply_customer_display(order_resp: OrderResponse, order: Order, names: dict[str, str]) -> None:
+    order_resp.customer_name = names.get(str(order.customer_id)) if order.customer_id else None
+    order_resp.customer_phone = order.sender_phone
+
+
 PLANNING_STATE_LABELS = {
     "WAITING_PACKAGE": "Awaiting Hub Drop-off",
     "READY_FOR_PLANNING": "Ready for Planning",
@@ -324,11 +339,13 @@ async def list_orders(
 
     response_list = []
     hub_map_full = {h.id: h for h in hubs}
+    customer_names = await _load_customer_names(db, [o.customer_id for o in orders])
     for o in orders:
         latest_mission = mission_by_order.get(o.id)
         planning_state = calculate_planning_state(o, latest_mission)
         origin_pkg = compute_origin_package_status(o, latest_mission)
         order_resp = OrderResponse.model_validate(o)
+        _apply_customer_display(order_resp, o, customer_names)
         order_resp.mission_id = latest_mission.id if latest_mission else None
         order_resp.payment_status = o.payment_status.value if hasattr(o.payment_status, "value") else str(o.payment_status or "")
         order_resp.planningState = planning_state
@@ -390,6 +407,7 @@ async def _build_order_response_detail(
     origin_pkg = compute_origin_package_status(order, latest_mission)
     
     order_resp = OrderResponse.model_validate(order)
+    _apply_customer_display(order_resp, order, await _load_customer_names(db, [order.customer_id]))
     order_resp.mission_id = latest_mission.id if latest_mission else None
     order_resp.payment_status = order.payment_status.value if hasattr(order.payment_status, "value") else str(order.payment_status or "")
     order_resp.planningState = planning_state

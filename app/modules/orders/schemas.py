@@ -14,6 +14,9 @@ class HubSchema(BaseModel):
 class OrderResponse(BaseModel):
     id: str
     customer_id: Optional[str]
+    # Thông tin hiển thị cho Operator (không hiển thị UUID trên UI)
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
     package_label: Optional[str]
     package_type: Optional[str]
     payload_kg: Optional[float]
