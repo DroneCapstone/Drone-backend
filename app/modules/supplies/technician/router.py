@@ -329,7 +329,9 @@ class ReplacementRequestCreate(BaseModel):
     damaged_item_id: Optional[str] = Field(default=None, max_length=100,
         description="BATTERY: battery_id bị hỏng (bắt buộc). PART: drone_id / mã linh kiện hỏng (tùy chọn).")
     part_category_id: Optional[int] = Field(default=None, description="Bắt buộc khi type=PART")
-    quantity: int = Field(default=1, ge=1, le=100)
+    # Không dùng ge/le của Pydantic (trả 422); kiểm tra thủ công trong endpoint để trả 400
+    # thống nhất với API parts request (PRQ-03).
+    quantity: int = 1
     reason: str = Field(..., min_length=1, max_length=2000)
     photo_urls: Optional[List[str]] = Field(default=None, max_length=10)
 
@@ -383,6 +385,10 @@ async def create_replacement_request(
 
     hub_id = _get_tech_hub(user)
     now = datetime.now(timezone.utc)
+    if body.quantity < 1:
+        raise HTTPException(status_code=400, detail="Minimum quantity is 1.")
+    if body.quantity > 100:
+        raise HTTPException(status_code=400, detail="Maximum quantity is 100.")
     reason = body.reason.strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Reason is required.")
@@ -447,6 +453,9 @@ async def list_my_replacement_requests(
     user: CurrentUser = Depends(allow_tech),
 ):
     q = select(ReplacementRequest).where(ReplacementRequest.requested_by == user.id)
+    if user.role != UserRole.ADMIN:
+        # SRS 4.2.4: Technician chỉ thao tác trong hub được phân công
+        q = q.where(ReplacementRequest.hub_id == _get_tech_hub(user))
     if status:
         q = q.where(ReplacementRequest.status == status)
     if type:
@@ -470,8 +479,10 @@ async def get_my_replacement_request(
     req = await db.get(ReplacementRequest, request_id)
     if not req:
         raise HTTPException(status_code=404, detail="Replacement request not found.")
-    if req.requested_by != user.id and user.role != UserRole.ADMIN:
-        raise HTTPException(status_code=403, detail="You do not have permission to view this replacement request.")
+    if user.role != UserRole.ADMIN:
+        # SRS 4.2.4: Technician chỉ xem yêu cầu của chính mình, trong hub được phân công
+        if req.hub_id != user.hub_id or req.requested_by != user.id:
+            raise HTTPException(status_code=403, detail="You do not have permission to view this replacement request.")
     cat = await db.get(PartCategory, req.part_category_id) if req.part_category_id else None
     return _replacement_out(req, cat.name if cat else None)
 
