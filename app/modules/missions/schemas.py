@@ -52,6 +52,7 @@ class RouteWeatherSchema(BaseModel):
 
 
 class RouteLegSchema(BaseModel):
+    leg_id: Optional[int] = None  # ID thực của MissionLeg trong DB
     from_hub_code: str
     to_hub_code: str
     distance_km: float
