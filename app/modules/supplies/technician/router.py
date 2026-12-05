@@ -1,24 +1,27 @@
 """
-[Technician] Supplies â€” Xem vÃ  quáº£n lÃ½ linh kiá»‡n táº¡i Hub cá»§a mÃ¬nh
+[Technician] Supplies — Xem và quản lý linh kiện tại Hub của mình
 
 Endpoints:
-  GET  /technician/supplies                       â€” váº­t tÆ° táº¡i Hub mÃ¬nh
-  GET  /technician/supplies/categories            â€” danh má»¥c linh kiá»‡n
-  POST /technician/supplies/parts-requests        â€” táº¡o Ä‘á» xuáº¥t thay linh kiá»‡n
-  GET  /technician/supplies/parts-requests        â€” danh sÃ¡ch Ä‘á» xuáº¥t cá»§a mÃ¬nh
-  GET  /technician/supplies/parts-requests/{id}   â€” chi tiáº¿t Ä‘á» xuáº¥t
-  PATCH /technician/supplies/parts-requests/{id}/fulfill â€” xÃ¡c nháº­n Ä‘Ã£ thay xong
-  GET  /technician/supplies/hub-detail            â€” chi tiáº¿t tá»“n kho táº¡i Hub
-  POST /technician/supplies/adjust                â€” Ä‘iá»u chá»‰nh sá»‘ lÆ°á»£ng kiá»ƒm kÃª
-  POST /technician/supplies/discard               â€” ghi nháº­n linh kiá»‡n há»ng
-  PATCH /technician/supplies/threshold            â€” Ä‘áº·t ngÆ°á»¡ng cáº£nh bÃ¡o
-  GET  /technician/supplies/transactions          â€” lá»‹ch sá»­ biáº¿n Ä‘á»™ng váº­t tÆ°
+  GET  /technician/supplies                       — vật tư tại Hub mình
+  GET  /technician/supplies/categories            — danh mục linh kiện
+  POST /technician/supplies/parts-requests        — tạo đề xuất thay linh kiện
+  GET  /technician/supplies/parts-requests        — danh sách đề xuất của mình
+  GET  /technician/supplies/parts-requests/{id}   — chi tiết đề xuất
+  PATCH /technician/supplies/parts-requests/{id}/fulfill — xác nhận đã thay xong
+  POST /technician/supplies/replacement-requests        — yêu cầu Admin cấp pin / linh kiện thay thế
+  GET  /technician/supplies/replacement-requests        — danh sách yêu cầu thay thế của mình
+  GET  /technician/supplies/replacement-requests/{id}   — chi tiết yêu cầu thay thế
+  GET  /technician/supplies/hub-detail            — chi tiết tồn kho tại Hub
+  POST /technician/supplies/adjust                — điều chỉnh số lượng kiểm kê
+  POST /technician/supplies/discard               — ghi nhận linh kiện hỏng
+  PATCH /technician/supplies/threshold            — đặt ngưỡng cảnh báo
+  GET  /technician/supplies/transactions          — lịch sử biến động vật tư
 """
 
 from datetime import datetime, timezone
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,13 +32,14 @@ from app.modules.supplies.audit import audit_supply_action
 from app.modules.supplies.models import (
     PartCategory, HubSupply, SupplyTransaction, PartsRequest,
     PartsRequestStatus, SupplyTxnReason,
+    ReplacementRequest, ReplacementType, ReplacementStatus,
 )
 
 router = APIRouter(prefix="/technician/supplies", tags=["Technician - Supplies"])
 allow_tech = RoleChecker([UserRole.TECHNICIAN, UserRole.ADMIN])
 
 
-# â”€â”€ Schemas â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Schemas ────────────────────────────────────────────────────────
 
 class PartCategoryOut(BaseModel):
     id: int
@@ -92,10 +96,10 @@ def _get_tech_hub(user: CurrentUser) -> int:
     return user.hub_id
 
 
-# â”€â”€ Endpoints â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Endpoints ──────────────────────────────────────────────────────
 
 @router.get("/categories", response_model=List[PartCategoryOut],
-            summary="Danh má»¥c linh kiá»‡n / váº­t tÆ° cÃ³ thá»ƒ Ä‘á» xuáº¥t")
+            summary="Danh mục linh kiện / vật tư có thể đề xuất")
 async def list_categories(
     db: AsyncSession = Depends(get_async_db),
     user: CurrentUser = Depends(allow_tech),
@@ -115,7 +119,7 @@ async def list_categories(
 
 
 @router.get("", response_model=List[HubSupplyOut],
-            summary="Váº­t tÆ° / linh kiá»‡n hiá»‡n cÃ³ táº¡i Hub cá»§a Technician")
+            summary="Vật tư / linh kiện hiện có tại Hub của Technician")
 async def get_hub_supplies(
     db: AsyncSession = Depends(get_async_db),
     user: CurrentUser = Depends(allow_tech),
@@ -141,16 +145,16 @@ async def get_hub_supplies(
 
 
 @router.post("/parts-requests", response_model=PartsRequestOut,
-             summary="Táº¡o Ä‘á» xuáº¥t sá»­ dá»¥ng linh kiá»‡n Ä‘á»ƒ sá»­a chá»¯a")
+             summary="Tạo đề xuất sử dụng linh kiện để sửa chữa")
 async def create_parts_request(
     body: PartsRequestCreate,
     db: AsyncSession = Depends(get_async_db),
     user: CurrentUser = Depends(allow_tech),
 ):
     """
-    Technician táº¡o Ä‘á» xuáº¥t.
-    - Hub Ä‘á»§ hÃ ng â†’ AUTO_APPROVED, trá»« ngay.
-    - KhÃ´ng Ä‘á»§ â†’ PENDING, chá» Admin duyá»‡t / Ä‘iá»u phá»‘i.
+    Technician tạo đề xuất.
+    - Hub đủ hàng → AUTO_APPROVED, trừ ngay.
+    - Không đủ → PENDING, chờ Admin duyệt / điều phối.
     """
     hub_id = _get_tech_hub(user)
     now = datetime.now(timezone.utc)
@@ -181,7 +185,7 @@ async def create_parts_request(
     )
     if has_stock:
         req.reviewed_at = now
-        req.admin_note = "Auto-approved â€” sufficient supplies at hub."
+        req.admin_note = "Auto-approved — sufficient supplies at hub."
 
     db.add(req)
     await db.flush()
@@ -199,7 +203,7 @@ async def create_parts_request(
 
     await db.flush()
 
-    # Notify Admin khi cÃ³ Ä‘á» xuáº¥t má»›i chá» duyá»‡t (trong cÃ¹ng 1 transaction)
+    # Notify Admin khi có đề xuất mới chờ duyệt (trong cùng 1 transaction)
     if not has_stock:
         try:
             from app.modules.system.models import Notification, NotificationType
@@ -213,11 +217,11 @@ async def create_parts_request(
                 for _uid in _admin_ids:
                     db.add(Notification(
                         user_id=_uid,
-                        title=f"New Parts Request â€” Hub #{hub_id}",
+                        title=f"New Parts Request — Hub #{hub_id}",
                         message=(
                             f"Technician requested {body.quantity_needed}x {cat.name}"
                             f"{' for drone ' + body.drone_id if body.drone_id else ''}. "
-                            f"Hub #{hub_id} has insufficient stock â€” Admin approval required."
+                            f"Hub #{hub_id} has insufficient stock — Admin approval required."
                         ),
                         notifications_type=NotificationType.MAINTENANCE,
                         reference_id=f"PARTS_REQUEST_{req.id}",
@@ -239,7 +243,7 @@ async def create_parts_request(
 
 
 @router.get("/parts-requests", response_model=List[PartsRequestOut],
-            summary="Äá» xuáº¥t linh kiá»‡n cá»§a Technician hiá»‡n táº¡i")
+            summary="Đề xuất linh kiện của Technician hiện tại")
 async def list_my_requests(
     status: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_async_db),
@@ -268,7 +272,7 @@ async def list_my_requests(
 
 
 @router.get("/parts-requests/{request_id}", response_model=PartsRequestOut,
-            summary="Chi tiáº¿t Ä‘á» xuáº¥t linh kiá»‡n")
+            summary="Chi tiết đề xuất linh kiện")
 async def get_request_detail(
     request_id: int,
     db: AsyncSession = Depends(get_async_db),
@@ -286,10 +290,10 @@ async def get_request_detail(
 
 
 @router.patch("/parts-requests/{request_id}/fulfill",
-              summary="XÃ¡c nháº­n Ä‘Ã£ thay linh kiá»‡n xong")
+              summary="Xác nhận đã thay linh kiện xong")
 async def mark_fulfilled(
     request_id: int,
-    actual_cost: Optional[float] = Query(None, description="Chi phÃ­ thá»±c táº¿ (VNÄ)"),
+    actual_cost: Optional[float] = Query(None, description="Chi phí thực tế (VNĐ)"),
     db: AsyncSession = Depends(get_async_db),
     user: CurrentUser = Depends(allow_tech),
 ):
@@ -315,20 +319,177 @@ async def mark_fulfilled(
             "status": PartsRequestStatus.FULFILLED.value}
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-# HUB-LEVEL SUPPLY MANAGEMENT (Technician táº¡i Hub mÃ¬nh)
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+# ══════════════════════════════════════════════════════════════════
+# REPLACEMENT REQUESTS (DEF-08) — Technician yêu cầu Admin cấp pin / linh kiện thay thế
+# Admin xử lý ở /admin/supplies/replacement-requests (supply / reject).
+# ══════════════════════════════════════════════════════════════════
+
+class ReplacementRequestCreate(BaseModel):
+    type: ReplacementType = Field(..., description="BATTERY hoặc PART")
+    damaged_item_id: Optional[str] = Field(default=None, max_length=100,
+        description="BATTERY: battery_id bị hỏng (bắt buộc). PART: drone_id / mã linh kiện hỏng (tùy chọn).")
+    part_category_id: Optional[int] = Field(default=None, description="Bắt buộc khi type=PART")
+    quantity: int = Field(default=1, ge=1, le=100)
+    reason: str = Field(..., min_length=1, max_length=2000)
+    photo_urls: Optional[List[str]] = Field(default=None, max_length=10)
+
+
+class TechReplacementRequestOut(BaseModel):
+    request_id: int
+    type: str
+    damaged_item_id: Optional[str] = None
+    part_category_id: Optional[int] = None
+    part_name: Optional[str] = None
+    quantity: int
+    reason: str
+    status: str
+    hub_id: int
+    requested_by: str
+    photo_urls: Optional[List[str]] = None
+    supplied_item_id: Optional[str] = None
+    supplied_at: Optional[datetime] = None
+    rejection_reason: Optional[str] = None
+    created_at: datetime
+    reviewed_at: Optional[datetime] = None
+
+
+def _replacement_out(req: ReplacementRequest, part_name: Optional[str]) -> TechReplacementRequestOut:
+    return TechReplacementRequestOut(
+        request_id=req.id, type=req.type.value, damaged_item_id=req.damaged_item_id,
+        part_category_id=req.part_category_id, part_name=part_name,
+        quantity=req.quantity, reason=req.reason, status=req.status.value,
+        hub_id=req.hub_id, requested_by=req.requested_by, photo_urls=req.photo_urls,
+        supplied_item_id=req.supplied_item_id, supplied_at=req.supplied_at,
+        rejection_reason=req.rejection_reason, created_at=req.created_at, reviewed_at=req.reviewed_at,
+    )
+
+
+@router.post("/replacement-requests", response_model=TechReplacementRequestOut, status_code=201,
+             summary="Tạo yêu cầu thay thế pin / linh kiện gửi Admin")
+async def create_replacement_request(
+    body: ReplacementRequestCreate,
+    db: AsyncSession = Depends(get_async_db),
+    user: CurrentUser = Depends(allow_tech),
+):
+    """
+    Technician tạo yêu cầu thay thế tại Hub của mình (status = AWAITING_SUPPLY).
+    - BATTERY: `damaged_item_id` = battery_id bị hỏng (phải tồn tại).
+    - PART: `part_category_id` phải là linh kiện đang active.
+    Thông báo cho toàn bộ Admin và ghi activity log.
+    """
+    from app.modules.fleet.models import Battery
+    from app.modules.system.models import Notification, NotificationType
+    from app.shared.workers import get_admin_ids
+
+    hub_id = _get_tech_hub(user)
+    now = datetime.now(timezone.utc)
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Reason is required.")
+
+    cat = None
+    damaged_item_id = (body.damaged_item_id or "").strip() or None
+    if body.type == ReplacementType.BATTERY:
+        if not damaged_item_id:
+            raise HTTPException(status_code=400, detail="damaged_item_id (battery ID) is required for a BATTERY request.")
+        if not await db.get(Battery, damaged_item_id):
+            raise HTTPException(status_code=404, detail=f"Battery '{damaged_item_id}' not found.")
+        part_category_id = None
+    else:
+        if not body.part_category_id:
+            raise HTTPException(status_code=400, detail="part_category_id is required for a PART request.")
+        cat = await db.get(PartCategory, body.part_category_id)
+        if not cat or not cat.is_active:
+            raise HTTPException(status_code=404, detail="Part category not found or inactive.")
+        part_category_id = cat.id
+
+    from app.shared.image_storage import normalize_image_list
+    req = ReplacementRequest(
+        requested_by=user.id, hub_id=hub_id, type=body.type,
+        damaged_item_id=damaged_item_id, part_category_id=part_category_id,
+        quantity=body.quantity, reason=reason,
+        photo_urls=normalize_image_list(body.photo_urls, category="supplies"),
+        status=ReplacementStatus.AWAITING_SUPPLY, created_at=now,
+    )
+    db.add(req)
+    await db.flush()
+
+    item_text = (f"battery {damaged_item_id}" if body.type == ReplacementType.BATTERY
+                 else f"{body.quantity}x {cat.name}")
+    for admin_id in await get_admin_ids(db):
+        db.add(Notification(
+            user_id=str(admin_id),
+            title=f"New Replacement Request #{req.id} — Hub #{hub_id}",
+            message=f"Technician requested a replacement {body.type.value.lower()}: {item_text}. Reason: {reason[:200]}",
+            notifications_type=NotificationType.MAINTENANCE,
+            reference_id=f"REPLACEMENT_REQUEST_{req.id}",
+            created_at=now,
+        ))
+
+    await db.commit()
+    await audit_supply_action(
+        db, user, "CREATE_REPLACEMENT_REQUEST", req.id,
+        f"Requested replacement {body.type.value} ({item_text}) at Hub #{hub_id}",
+        details={"request_id": req.id, "type": body.type.value, "hub_id": hub_id,
+                 "damaged_item_id": damaged_item_id, "part_category_id": part_category_id,
+                 "quantity": body.quantity},
+    )
+    return _replacement_out(req, cat.name if cat else None)
+
+
+@router.get("/replacement-requests", response_model=List[TechReplacementRequestOut],
+            summary="Danh sách yêu cầu thay thế của Technician hiện tại")
+async def list_my_replacement_requests(
+    status: Optional[ReplacementStatus] = Query(None),
+    type: Optional[ReplacementType] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_async_db),
+    user: CurrentUser = Depends(allow_tech),
+):
+    q = select(ReplacementRequest).where(ReplacementRequest.requested_by == user.id)
+    if status:
+        q = q.where(ReplacementRequest.status == status)
+    if type:
+        q = q.where(ReplacementRequest.type == type)
+    rows = (await db.execute(q.order_by(ReplacementRequest.created_at.desc()).limit(limit))).scalars().all()
+
+    cat_ids = list({r.part_category_id for r in rows if r.part_category_id})
+    cats = {c.id: c.name for c in (await db.execute(
+        select(PartCategory).where(PartCategory.id.in_(cat_ids))
+    )).scalars().all()} if cat_ids else {}
+    return [_replacement_out(r, cats.get(r.part_category_id)) for r in rows]
+
+
+@router.get("/replacement-requests/{request_id}", response_model=TechReplacementRequestOut,
+            summary="Chi tiết yêu cầu thay thế")
+async def get_my_replacement_request(
+    request_id: int,
+    db: AsyncSession = Depends(get_async_db),
+    user: CurrentUser = Depends(allow_tech),
+):
+    req = await db.get(ReplacementRequest, request_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Replacement request not found.")
+    if req.requested_by != user.id and user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=403, detail="You do not have permission to view this replacement request.")
+    cat = await db.get(PartCategory, req.part_category_id) if req.part_category_id else None
+    return _replacement_out(req, cat.name if cat else None)
+
+
+# ══════════════════════════════════════════════════════════════════
+# HUB-LEVEL SUPPLY MANAGEMENT (Technician tại Hub mình)
+# ══════════════════════════════════════════════════════════════════
 
 class AdjustBody(BaseModel):
     part_category_id: int
-    quantity_delta: int          # dÆ°Æ¡ng = tÃ¬m thÃªm, Ã¢m = máº¥t / sai sá»‘
+    quantity_delta: int          # dương = tìm thêm, âm = mất / sai số
     note: Optional[str] = None
 
 
 class DiscardBody(BaseModel):
     part_category_id: int
     quantity: int
-    note: Optional[str] = None   # lÃ½ do: vá»¡, han gá»‰, háº¿t háº¡n...
+    note: Optional[str] = None   # lý do: vỡ, han gỉ, hết hạn...
 
 
 class ThresholdBody(BaseModel):
@@ -336,7 +497,7 @@ class ThresholdBody(BaseModel):
     min_stock_threshold: int
 
 
-@router.get("/hub-detail", summary="Chi tiáº¿t tá»“n kho spare part táº¡i Hub cá»§a Technician")
+@router.get("/hub-detail", summary="Chi tiết tồn kho spare part tại Hub của Technician")
 async def get_my_hub_detail(
     low_stock_only: bool = Query(False),
     category_type: Optional[str] = Query(None),
@@ -344,8 +505,8 @@ async def get_my_hub_detail(
     user: CurrentUser = Depends(allow_tech),
 ):
     """
-    Xem toÃ n bá»™ spare part táº¡i Hub cá»§a mÃ¬nh â€” sá»‘ lÆ°á»£ng, ngÆ°á»¡ng cáº£nh bÃ¡o,
-    giÃ¡ tham chiáº¿u, tráº¡ng thÃ¡i low_stock.
+    Xem toàn bộ spare part tại Hub của mình — số lượng, ngưỡng cảnh báo,
+    giá tham chiếu, trạng thái low_stock.
     """
     from app.modules.system.models import Hub
     hub_id = _get_tech_hub(user)
@@ -396,8 +557,8 @@ async def adjust_supply(
     user: CurrentUser = Depends(allow_tech),
 ):
     """
-    Technician Ä‘iá»u chá»‰nh sá»‘ lÆ°á»£ng thá»±c táº¿ táº¡i Hub cá»§a mÃ¬nh sau khi kiá»ƒm kÃª.
-    Sinh SupplyTransaction vá»›i reason=Adjust Ä‘á»ƒ ghi log.
+    Technician điều chỉnh số lượng thực tế tại Hub của mình sau khi kiểm kê.
+    Sinh SupplyTransaction với reason=Adjust để ghi log.
     """
     hub_id = _get_tech_hub(user)
     cat = await db.get(PartCategory, body.part_category_id)
@@ -458,8 +619,8 @@ async def discard_supply(
     user: CurrentUser = Depends(allow_tech),
 ):
     """
-    Technician ghi nháº­n linh kiá»‡n khÃ´ng cÃ²n sá»­ dá»¥ng Ä‘Æ°á»£c (vá»¡, há»ng, háº¿t háº¡n)
-    â†’ trá»« tá»“n kho, log lÃ½ do.
+    Technician ghi nhận linh kiện không còn sử dụng được (vỡ, hỏng, hết hạn)
+    → trừ tồn kho, log lý do.
     """
     if body.quantity < 1:
         raise HTTPException(status_code=400, detail="Minimum discard quantity is 1.")
@@ -513,8 +674,8 @@ async def set_threshold(
     user: CurrentUser = Depends(allow_tech),
 ):
     """
-    Technician tá»± thiáº¿t láº­p ngÆ°á»¡ng cáº£nh bÃ¡o cho tá»«ng loáº¡i linh kiá»‡n táº¡i Hub mÃ¬nh.
-    Khi quantity <= min_stock_threshold â†’ há»‡ thá»‘ng Ä‘Ã¡nh dáº¥u low_stock.
+    Technician tự thiết lập ngưỡng cảnh báo cho từng loại linh kiện tại Hub mình.
+    Khi quantity <= min_stock_threshold → hệ thống đánh dấu low_stock.
     """
     if body.min_stock_threshold < 0:
         raise HTTPException(status_code=400, detail="Threshold must be >= 0.")
@@ -553,7 +714,7 @@ async def set_threshold(
     }
 
 
-@router.get("/transactions", summary="Lá»‹ch sá»­ biáº¿n Ä‘á»™ng váº­t tÆ° táº¡i Hub cá»§a Technician")
+@router.get("/transactions", summary="Lịch sử biến động vật tư tại Hub của Technician")
 async def get_my_hub_transactions(
     part_category_id: Optional[int] = Query(None),
     reason: Optional[str] = Query(None),
@@ -561,7 +722,7 @@ async def get_my_hub_transactions(
     db: AsyncSession = Depends(get_async_db),
     user: CurrentUser = Depends(allow_tech),
 ):
-    """Xem log táº¥t cáº£ biáº¿n Ä‘á»™ng váº­t tÆ° táº¡i Hub cá»§a mÃ¬nh (nháº­p, xuáº¥t, há»§y, Ä‘iá»u chá»‰nh)."""
+    """Xem log tất cả biến động vật tư tại Hub của mình (nhập, xuất, hủy, điều chỉnh)."""
     hub_id = _get_tech_hub(user)
     q = select(SupplyTransaction).where(
         SupplyTransaction.hub_id == hub_id

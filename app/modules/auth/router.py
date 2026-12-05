@@ -124,9 +124,10 @@ async def login(
     Kiểm tra thông tin đăng nhập, nếu hợp lệ sẽ trả về access token và refresh token.
     """
     user = await service.get_user_by_email(db, body.email)
+    # DEF-03: phải await trực tiếp — FastAPI bỏ qua background task khi endpoint raise HTTPException,
+    # nên log đăng nhập thất bại trước đây không bao giờ được ghi.
     if not user or not user.hashed_password or not await service.verify_password_async(body.password, user.hashed_password):
-        background_tasks.add_task(
-            _log_failed_login_bg,
+        await _log_failed_login_bg(
             user.id if user else None,
             body.email,
             user.role.value if user else None,
@@ -134,8 +135,7 @@ async def login(
         )
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.is_active:
-        background_tasks.add_task(
-            _log_failed_login_bg,
+        await _log_failed_login_bg(
             user.id,
             user.email,
             user.role.value,

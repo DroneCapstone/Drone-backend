@@ -103,7 +103,11 @@ def _compute_catboost_treeshap(model_features: dict) -> Optional[dict]:
         from catboost import Pool
 
         feat_names = list(getattr(model_pipeline, "features", list(model_features.keys())))
-        df_row = pd.DataFrame([{k: model_features.get(k) for k in feat_names}])
+        # DEF-10: model được train với payload tính bằng GRAM; phần còn lại của hệ thống dùng kg.
+        model_input = dict(model_features)
+        if model_input.get("payload") is not None:
+            model_input["payload"] = float(model_input["payload"]) * 1000.0
+        df_row = pd.DataFrame([{k: model_input.get(k) for k in feat_names}])
         X_proc = model_pipeline.transform(df_row)
         pred_eff = float(model_pipeline.model.predict(X_proc)[0])
         if math.isnan(pred_eff) or pred_eff <= 0.5:

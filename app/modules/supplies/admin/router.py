@@ -36,7 +36,7 @@ from app.modules.supplies.models import (
     PartsRequestStatus, SupplyTxnReason,
 )
 from app.modules.missions.models import Mission, MissionStatus
-from app.modules.system.models import Hub
+from app.modules.system.models import Hub, Notification, NotificationType
 from app.modules.supplies.audit import audit_supply_action
 from app.modules.fleet.models import Battery
 
@@ -583,8 +583,32 @@ async def approve_request(
                  f"{cat.name if cat else '?'} for drone {req.drone_id or 'N/A'}",
             created_at=now,
         ))
-        # NOTE: Parts request approval — no in-app notification to Tech.
-        # Tech is notified via maintenance alerts and mission scheduling events.
+        # DEF-06: báo Technician đã gửi đề xuất (cùng transaction với việc trừ kho).
+        if req.requested_by:
+            db.add(Notification(
+                user_id=str(req.requested_by),
+                title=f"Request #{req.id} Approved",
+                message=(
+                    f"Your parts request #{req.id} ({req.quantity_needed}x {cat.name if cat else 'part'}"
+                    f"{f' for drone {req.drone_id}' if req.drone_id else ''}) was approved; "
+                    f"the parts were deducted from Hub #{req.hub_id} stock."
+                    + (f" Admin note: {body.admin_note}" if body.admin_note else "")
+                ),
+                notifications_type=NotificationType.MAINTENANCE,
+                reference_id=f"PARTS_REQUEST_{req.id}",
+                drone_id=str(req.drone_id) if req.drone_id else None,
+                created_at=now,
+            ))
+        await db.commit()
+
+        await audit_supply_action(
+            db, user, "APPROVE_PARTS_REQUEST", req.id,
+            f"Approved parts request #{req.id}: {req.quantity_needed}x part #{req.part_category_id} at Hub #{req.hub_id}",
+            details={
+                "request_id": req.id, "hub_id": req.hub_id, "part_category_id": req.part_category_id,
+                "quantity": req.quantity_needed, "drone_id": req.drone_id, "remaining_stock": inv.quantity,
+            },
+        )
 
         return {"message": "Approved; parts have been deducted from hub stock.",
                 "request_id": request_id, "status": PartsRequestStatus.APPROVED.value,
@@ -1310,6 +1334,25 @@ async def confirm_supply(
     req.reviewed_at = now
     req.supplied_at = now
 
+    # DEF-07: báo Technician đã được Admin cấp phát (cùng transaction với cập nhật kho/pin).
+    if req.requested_by:
+        if req.type == ReplacementType.BATTERY:
+            item_text = f"battery {req.supplied_item_id}"
+        else:
+            part_cat = await db.get(PartCategory, req.part_category_id) if req.part_category_id else None
+            item_text = f"{req.quantity}x {part_cat.name if part_cat else 'part'}"
+        db.add(Notification(
+            user_id=str(req.requested_by),
+            title=f"Replacement Request #{req.id} Supplied",
+            message=(
+                f"Your replacement request #{req.id} has been supplied by Admin: {item_text} "
+                f"is now available at Hub #{req.hub_id}."
+            ),
+            notifications_type=NotificationType.MAINTENANCE,
+            reference_id=f"REPLACEMENT_REQUEST_{req.id}",
+            created_at=now,
+        ))
+
     await db.commit()
 
     await audit_supply_action(
@@ -1317,8 +1360,6 @@ async def confirm_supply(
         f"Supplied replacement request #{req.id} ({req.type.value}, qty {req.quantity})",
         details={"request_id": req.id, "type": req.type.value, "hub_id": req.hub_id, "quantity": req.quantity},
     )
-    # NOTE: Replacement supply/reject — no in-app notification.
-    # Tech is notified via maintenance alerts and mission scheduling events.
 
     return {
         "message": f"Đã cấp phát thành công.",
