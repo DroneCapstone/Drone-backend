@@ -4859,14 +4859,6 @@ async def analyze_mission_planning(
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
 
-        total_bundle_payload = None
-        if request.bundledOrderIds:
-            all_bundle_ids = [clean_order_id] + [str(x).strip() for x in request.bundledOrderIds if str(x).strip()]
-            val_res = await validate_bundle_orders(db, all_bundle_ids, clean_drone_id)
-            if not val_res["is_valid"]:
-                raise HTTPException(status_code=400, detail=val_res["message"])
-            total_bundle_payload = val_res["total_payload_kg"]
-
         analyze_ctx = {"drones_by_id": {preloaded_drone.id: preloaded_drone}} if preloaded_drone is not None else None
         routes_schemas, raw_data_list = await compute_mission_routes_internal(
             db=db,
@@ -4874,11 +4866,111 @@ async def analyze_mission_planning(
             drone_id=clean_drone_id,
             battery_id=requested_battery_id,
             strict_battery=bool(requested_battery_id),
-            override_payload_kg=total_bundle_payload,
+            override_payload_kg=None,
             recommend_mode=getattr(request, "recommend_mode", "AUTO"),
             zone_tracker=zone_tracker,
             preloaded_context=analyze_ctx,
         )
+
+        # ── Xác thực đơn gộp SAU KHI đã có tuyến & danh sách Relay Hub thực tế (Relay-Hub-Only + Per-Leg AI Energy) ──
+        total_bundle_payload = None
+        if request.bundledOrderIds:
+            all_bundle_ids = [clean_order_id] + [
+                str(x).strip()
+                for x in request.bundledOrderIds
+                if str(x).strip() and str(x).strip() != clean_order_id
+            ]
+            if len(all_bundle_ids) > 1:
+                eff_orig_id = (
+                    raw_data_list[0].get("_eff_origin_hub_id")
+                    if raw_data_list and isinstance(raw_data_list[0], dict)
+                    else None
+                ) or order.origin_hub_id
+                validated_any = False
+                last_bundle_err = "Combined route and per-leg payload could not be verified."
+                for r_idx, r_schema in enumerate(routes_schemas):
+                    raw_d = raw_data_list[r_idx] if r_idx < len(raw_data_list) else {}
+                    raw_legs = (raw_d.get("legs_detail") or []) if isinstance(raw_d, dict) else []
+                    schema_legs = r_schema.legs_detail or []
+                    if len(schema_legs) < 2:
+                        continue
+
+                    route_relay_hub_ids = [
+                        int(lg.to_hub_id)
+                        for lg in schema_legs[:-1]
+                        if lg.to_hub_id is not None
+                        and int(lg.to_hub_id) not in (int(eff_orig_id or 0), int(order.destination_hub_id or 0))
+                    ]
+                    route_legs_dicts = []
+                    leg_bat_wh_map: dict[int, float] = {}
+                    for l_idx, lg in enumerate(schema_legs):
+                        raw_lg = raw_legs[l_idx] if l_idx < len(raw_legs) and isinstance(raw_legs[l_idx], dict) else {}
+                        route_legs_dicts.append({
+                            "from_hub_id": lg.from_hub_id,
+                            "to_hub_id": lg.to_hub_id,
+                            "from_hub_code": lg.from_hub_code,
+                            "to_hub_code": lg.to_hub_code,
+                            "distance_km": lg.distance_km,
+                            "energy_wh": lg.energy_wh,
+                            "weather": raw_lg.get("weather"),
+                        })
+                        bat_wh = lg.battery_energy_wh or lg.battery_capacity_wh
+                        if bat_wh is not None:
+                            leg_bat_wh_map[l_idx] = float(bat_wh)
+
+                    default_bat_wh = float(
+                        r_schema.assignedBatteryEnergyWh
+                        or r_schema.assignedBatteryCapacityWh
+                        or (leg_bat_wh_map.get(0) if leg_bat_wh_map else 444.0)
+                        or 444.0
+                    )
+                    resolved_d_id = clean_drone_id or (str(r_schema.suggestedDroneId) if r_schema.suggestedDroneId else None)
+                    try:
+                        val_res = await validate_bundle_orders(
+                            db=db,
+                            order_ids=all_bundle_ids,
+                            drone_id=resolved_d_id,
+                            strict_payment=False,
+                            relay_hub_ids=route_relay_hub_ids,
+                            route_legs=route_legs_dicts,
+                            leg_battery_energy_map=leg_bat_wh_map,
+                            default_battery_energy_wh=default_bat_wh,
+                        )
+                    except HTTPException as exc:
+                        last_bundle_err = str(exc.detail)
+                        continue
+
+                    if not val_res.get("is_valid"):
+                        last_bundle_err = str(val_res.get("message") or last_bundle_err)
+                        continue
+
+                    validated_any = True
+                    total_bundle_payload = val_res["total_payload_kg"]
+                    e_eval = val_res.get("energy_analysis") or {}
+                    if e_eval.get("bundled_total_energy_wh") is not None:
+                        r_schema.predictedEnergyWh = round(float(e_eval["bundled_total_energy_wh"]), 2)
+                        if isinstance(raw_d, dict):
+                            raw_d["predictedEnergyWh"] = r_schema.predictedEnergyWh
+                    for pe in e_eval.get("per_leg_energy") or []:
+                        l_idx = int(pe["leg_sequence"]) - 1
+                        if 0 <= l_idx < len(schema_legs):
+                            new_e = round(float(pe["bundled_energy_wh"]), 2)
+                            schema_legs[l_idx].energy_wh = new_e
+                            bat_cap = float(
+                                schema_legs[l_idx].battery_energy_wh
+                                or schema_legs[l_idx].battery_capacity_wh
+                                or default_bat_wh
+                            )
+                            if bat_cap > 0:
+                                cons_pct = min(100, int(round((new_e / bat_cap) * 100.0)))
+                                schema_legs[l_idx].battery_consumption_pct = cons_pct
+                                schema_legs[l_idx].remaining_battery_pct = max(0, 100 - cons_pct)
+                            if l_idx < len(raw_legs) and isinstance(raw_legs[l_idx], dict):
+                                raw_legs[l_idx]["energy_wh"] = new_e
+                                raw_legs[l_idx]["payload_kg"] = float(pe.get("bundled_payload_kg") or order.payload_kg or 0)
+
+                if not validated_any:
+                    raise HTTPException(status_code=400, detail=last_bundle_err)
 
         # Lưu cache kết quả phân tích để bước Create/Assign Mission tái sử dụng ngay mà không chạy lại từ đầu
         cache_payload = total_bundle_payload if total_bundle_payload is not None else float(order.payload_kg or 0)
