@@ -7502,6 +7502,62 @@ async def update_simulator_config(
     }
 
 
+class WeatherSimulationRequest(BaseModel):
+    enabled: Optional[bool] = None
+    preset: Optional[str] = None          # "clear" | "breezy" | "rainy"
+    temperature: Optional[float] = None
+    humidity: Optional[float] = None
+    wind_speed: Optional[float] = None
+    wind_gust: Optional[float] = None
+    wind_direction: Optional[float] = None
+    precipitation: Optional[float] = None
+    pressure: Optional[float] = None
+    weather_code: Optional[int] = None
+    condition_label: Optional[str] = None
+
+
+@router.get("/weather/simulation", summary="Xem trạng thái thời tiết thật / mô phỏng hiện tại")
+async def get_weather_simulation(
+    user: CurrentUser = Depends(allow_operator),
+):
+    from app.shared.weather import get_weather_simulation_config
+    return get_weather_simulation_config()
+
+
+@router.patch("/weather/simulation", summary="Bật/tắt mô phỏng thời tiết (dự phòng khi demo gặp mưa thật)")
+async def update_weather_simulation(
+    body: WeatherSimulationRequest,
+    user: CurrentUser = Depends(allow_operator),
+):
+    from app.shared.weather import set_weather_simulation_config
+    try:
+        cfg = set_weather_simulation_config(
+            enabled=body.enabled,
+            preset=body.preset,
+            temperature=body.temperature,
+            humidity=body.humidity,
+            wind_speed=body.wind_speed,
+            wind_gust=body.wind_gust,
+            wind_direction=body.wind_direction,
+            precipitation=body.precipitation,
+            pressure=body.pressure,
+            weather_code=body.weather_code,
+            condition_label=body.condition_label,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    _invalidate_route_analysis_cache()
+    return {
+        "message": (
+            f"Weather simulation ENABLED (preset={cfg['preset']})."
+            if cfg["enabled"]
+            else "Weather simulation DISABLED — using live Open-Meteo weather."
+        ),
+        "config": cfg,
+    }
+
+
 # ── Operator: Proof Images ────────────────────────────────────────────────────
 
 @router.get("/orders/{order_id}/proof-images", summary="Hình ảnh minh chứng khách giao đơn tại hub")
