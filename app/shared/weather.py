@@ -10,11 +10,12 @@ Open-Meteo:
 """
 
 import asyncio
+import os
 import time
 import weakref
 import httpx
-from typing import Optional
-from dataclasses import dataclass
+from typing import Any, Optional
+from dataclasses import dataclass, replace
 
 
 @dataclass
@@ -43,6 +44,144 @@ _WEATHER_NEG_CACHE_TTL_SEC = 20.0
 _WEATHER_CACHE_MAX = 512
 _WEATHER_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
 _WEATHER_INFLIGHT_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[float, float], asyncio.Future]] = weakref.WeakKeyDictionary()
+
+
+# ── Chế độ mô phỏng thời tiết (dự phòng khi bảo vệ gặp mưa bão thật ngoài trời) ──
+# Mặc định TẮT (enabled=False) → dùng 100% thời tiết thực tế từ Open-Meteo.
+# Có thể bật/tắt nóng qua API `PATCH /api/v1/operator/missions/weather/simulation`
+# hoặc biến môi trường `WEATHER_SIMULATION_MODE=clear|breezy|rainy`.
+WEATHER_SIMULATION_PRESETS: dict[str, WeatherData] = {
+    "clear": WeatherData(
+        temperature=25.5,
+        apparent_temperature=26.5,
+        dew_point=18.5,
+        humidity=58.0,
+        wind_speed=4.2,
+        wind_gust=5.2,
+        wind_direction=338.0,   # Gió nhẹ hướng Tây Bắc (thuận chiều bay Bắc -> Nam)
+        precipitation=0.0,
+        pressure=1013.0,
+        cloud_cover=15.0,
+        weather_code=0,
+        condition_label="Clear sky",
+    ),
+    "breezy": WeatherData(
+        temperature=29.5,
+        apparent_temperature=31.5,
+        dew_point=23.5,
+        humidity=72.0,
+        wind_speed=5.5,
+        wind_gust=8.2,
+        wind_direction=240.0,
+        precipitation=0.0,
+        pressure=1009.5,
+        cloud_cover=55.0,
+        weather_code=2,
+        condition_label="Partly cloudy",
+    ),
+    "rainy": WeatherData(
+        temperature=26.0,
+        apparent_temperature=28.0,
+        dew_point=24.6,
+        humidity=92.0,
+        wind_speed=10.5,
+        wind_gust=14.8,
+        wind_direction=335.0,
+        precipitation=7.2,
+        pressure=1003.5,
+        cloud_cover=96.0,
+        weather_code=65,
+        condition_label="Heavy rain",
+    ),
+}
+
+_env_sim_preset = (os.getenv("WEATHER_SIMULATION_MODE") or "").strip().lower()
+_WEATHER_SIM_STATE: dict[str, Any] = {
+    "enabled": _env_sim_preset in WEATHER_SIMULATION_PRESETS,
+    "preset": _env_sim_preset if _env_sim_preset in WEATHER_SIMULATION_PRESETS else "clear",
+    "weather": replace(WEATHER_SIMULATION_PRESETS.get(_env_sim_preset, WEATHER_SIMULATION_PRESETS["clear"])),
+}
+
+
+def get_weather_simulation_config() -> dict[str, Any]:
+    """Trả về trạng thái hiện tại của chế độ mô phỏng thời tiết."""
+    w: WeatherData = _WEATHER_SIM_STATE["weather"]
+    return {
+        "enabled": bool(_WEATHER_SIM_STATE["enabled"]),
+        "mode": "simulated" if _WEATHER_SIM_STATE["enabled"] else "live",
+        "preset": _WEATHER_SIM_STATE["preset"],
+        "available_presets": list(WEATHER_SIMULATION_PRESETS.keys()),
+        "simulated_weather": {
+            "temperature": w.temperature,
+            "humidity": w.humidity,
+            "wind_speed": w.wind_speed,
+            "wind_gust": w.wind_gust,
+            "wind_direction": w.wind_direction,
+            "precipitation": w.precipitation,
+            "pressure": w.pressure,
+            "cloud_cover": w.cloud_cover,
+            "weather_code": w.weather_code,
+            "condition_label": w.condition_label,
+        },
+    }
+
+
+def set_weather_simulation_config(
+    *,
+    enabled: Optional[bool] = None,
+    preset: Optional[str] = None,
+    temperature: Optional[float] = None,
+    humidity: Optional[float] = None,
+    wind_speed: Optional[float] = None,
+    wind_gust: Optional[float] = None,
+    wind_direction: Optional[float] = None,
+    precipitation: Optional[float] = None,
+    pressure: Optional[float] = None,
+    weather_code: Optional[int] = None,
+    condition_label: Optional[str] = None,
+) -> dict[str, Any]:
+    """Bật/tắt hoặc cập nhật thông số mô phỏng thời tiết ở runtime và xóa cache thời tiết."""
+    if preset is not None:
+        key = preset.strip().lower()
+        if key not in WEATHER_SIMULATION_PRESETS:
+            raise ValueError(f"Unknown weather preset '{preset}'. Allowed: {', '.join(WEATHER_SIMULATION_PRESETS.keys())}")
+        _WEATHER_SIM_STATE["preset"] = key
+        _WEATHER_SIM_STATE["weather"] = replace(WEATHER_SIMULATION_PRESETS[key])
+
+    w: WeatherData = _WEATHER_SIM_STATE["weather"]
+    if temperature is not None:
+        w.temperature = float(temperature)
+        w.apparent_temperature = float(temperature) + 1.5
+    if humidity is not None:
+        w.humidity = float(humidity)
+    if wind_speed is not None:
+        w.wind_speed = float(wind_speed)
+    if wind_gust is not None:
+        w.wind_gust = float(wind_gust)
+    if wind_direction is not None:
+        w.wind_direction = float(wind_direction) % 360.0
+    if precipitation is not None:
+        w.precipitation = max(0.0, float(precipitation))
+    if pressure is not None:
+        w.pressure = float(pressure)
+    if weather_code is not None:
+        w.weather_code = int(weather_code)
+        if condition_label is None:
+            w.condition_label = weather_description(int(weather_code))
+    if condition_label is not None:
+        w.condition_label = str(condition_label)
+
+    if enabled is not None:
+        _WEATHER_SIM_STATE["enabled"] = bool(enabled)
+
+    _WEATHER_CACHE.clear()
+    return get_weather_simulation_config()
+
+
+def _get_simulated_weather() -> Optional[WeatherData]:
+    if not _WEATHER_SIM_STATE["enabled"]:
+        return None
+    return replace(_WEATHER_SIM_STATE["weather"])
 
 
 def _weather_grid_key(lat: float, lng: float) -> tuple[float, float]:
@@ -176,9 +315,13 @@ async def _fetch_weather_network(
 async def fetch_weather(lat: float, lng: float, use_cache: bool = True) -> Optional[WeatherData]:
     """
     Gọi Open-Meteo API lấy thời tiết hiện tại tại tọa độ (lat, lng).
-    Hỗ trợ lưới 0.05° (~5.5 km), fresh cache 15 phút và Stale-While-Revalidate 60 phút
-    (trả ngay dữ liệu cũ và làm mới ngầm ở nền) để API không bị block chờ HTTP bên ngoài.
+    Nếu chế độ mô phỏng thời tiết (`WEATHER_SIMULATION_MODE` hoặc API runtime) đang BẬT,
+    trả về dữ liệu thời tiết mô phỏng thay vì gọi Open-Meteo.
     """
+    sim = _get_simulated_weather()
+    if sim is not None:
+        return sim
+
     cache_key = _weather_grid_key(lat, lng)
     now_mono = time.monotonic()
 
@@ -218,6 +361,10 @@ async def fetch_weather_at(
     """
     if offset_minutes <= 0:
         return await fetch_weather(lat, lng)
+
+    sim = _get_simulated_weather()
+    if sim is not None:
+        return sim
 
     # Làm tròn offset về giờ gần nhất (Open-Meteo hourly resolution = 1h)
     offset_hours = max(0, round(offset_minutes / 60.0))
