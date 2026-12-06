@@ -2327,6 +2327,13 @@ async def compute_mission_routes_internal(
 
     payload = effective_payload
 
+    # Đồng bộ thời tiết (thật Open-Meteo hoặc Simulated weather) vào bước tìm đường Relay ZONE 06
+    _plan_weather_raw = await fetch_weather(
+        ((origin_hub.latitude or 0) + (dest_hub.latitude or 0)) / 2.0,
+        ((origin_hub.longitude or 0) + (dest_hub.longitude or 0)) / 2.0,
+    )
+    _plan_weather_override = weather_to_override_dict(_plan_weather_raw)
+
     def plan_single_path(
         mode="energy",
         exclude_nodes=None,
@@ -2385,7 +2392,12 @@ async def compute_mission_routes_internal(
                     n_hub.latitude or 0, n_hub.longitude or 0
                 )
                 pred = predict_flight_energy_cached(
-                    dist_km, payload, speed=speed, altitude=altitude, bearing_deg=_seg_bearing(curr_h, n_hub)
+                    dist_km,
+                    payload,
+                    speed=speed,
+                    altitude=altitude,
+                    weather_override=_plan_weather_override,
+                    bearing_deg=_seg_bearing(curr_h, n_hub),
                 )
                 energy_wh = pred["energy_wh"]
 
