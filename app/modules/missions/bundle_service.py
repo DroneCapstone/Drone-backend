@@ -87,8 +87,9 @@ def _weather_cache_key(weather_override: Optional[dict]) -> Optional[tuple]:
     if not weather_override or not isinstance(weather_override, dict):
         return None
     fields = (
-        "temperature_c", "temperature", "humidity_pct", "humidity",
-        "avg_wind_speed", "wind_speed", "wind_gust_ms", "wind_gust",
+        "temperature_c", "temperature", "dew_point_c", "dew_point",
+        "humidity_pct", "humidity",
+        "wind_speed_ms", "avg_wind_speed", "wind_speed", "wind_gust_ms", "wind_gust",
         "wind_dir_deg", "wind_direction", "pressure_hpa", "pressure",
         "cloud_cover_pct", "cloud_cover", "precipitation_mm", "precipitation",
     )
@@ -102,6 +103,7 @@ def predict_flight_energy_cached(
     altitude: float = 50.0,
     weather_override: Optional[dict] = None,
     bearing_deg: Optional[float] = None,
+    compute_shap: bool = True,
 ) -> dict:
     """Memoized wrapper around `predict_flight_energy` returning an isolated copy."""
     key = (
@@ -111,6 +113,7 @@ def predict_flight_energy_cached(
         round(float(altitude or 50.0), 1),
         _weather_cache_key(weather_override),
         round(float(bearing_deg) % 360.0, 1) if bearing_deg is not None else None,
+        bool(compute_shap),
     )
     cached = _FLIGHT_ENERGY_CACHE.get(key)
     if cached is not None:
@@ -123,6 +126,7 @@ def predict_flight_energy_cached(
         altitude=altitude,
         weather_override=weather_override,
         bearing_deg=bearing_deg,
+        compute_shap=compute_shap,
     )
     if len(_FLIGHT_ENERGY_CACHE) >= _FLIGHT_ENERGY_CACHE_MAX:
         _FLIGHT_ENERGY_CACHE.clear()

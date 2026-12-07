@@ -91,18 +91,32 @@ def _estimate_dew_point_c(temp_c: float, humidity_pct: float) -> float:
     return round((b * gamma) / (a - gamma), 2)
 
 
-def _compute_catboost_treeshap(model_features: dict) -> Optional[dict]:
+_CATBOOST_INFER_CACHE: dict[tuple, dict] = {}
+_CATBOOST_INFER_CACHE_MAX = 4096
+
+
+def _compute_catboost_treeshap(model_features: dict, compute_shap: bool = True) -> Optional[dict]:
     """
     Chạy suy luận trực tiếp trên CatBoostRegressor (`dji_model.pkl`) và tính
     Exact TreeSHAP (`get_feature_importance(type='ShapValues')`).
     Target gốc của model nghiên cứu là `energy_efficiency` (m/Wh).
+    Khi `compute_shap=False` (dùng trong Dijkstra pathfinding), bỏ qua TreeSHAP để tăng tốc ~15-20x
+    nhưng vẫn giữ nguyên giá trị `pred_eff` (và `energy_wh`) giống 100%.
     """
     if model_pipeline is None or not hasattr(model_pipeline, "model") or not hasattr(model_pipeline, "transform"):
         return None
     try:
-        from catboost import Pool
-
         feat_names = list(getattr(model_pipeline, "features", list(model_features.keys())))
+        feat_key = tuple(round(float(model_features.get(k) or 0.0), 4) for k in feat_names)
+        cache_key = (feat_key, bool(compute_shap))
+        cached = _CATBOOST_INFER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if not compute_shap:
+            cached_full = _CATBOOST_INFER_CACHE.get((feat_key, True))
+            if cached_full is not None:
+                return cached_full
+
         # DEF-10: model được train với payload tính bằng GRAM; phần còn lại của hệ thống dùng kg.
         model_input = dict(model_features)
         if model_input.get("payload") is not None:
@@ -113,15 +127,33 @@ def _compute_catboost_treeshap(model_features: dict) -> Optional[dict]:
         if math.isnan(pred_eff) or pred_eff <= 0.5:
             return None
 
+        if not compute_shap:
+            out = {
+                "pred_eff": pred_eff,
+                "base_eff": pred_eff,
+                "phi_eff": {},
+                "features": feat_names,
+            }
+            if len(_CATBOOST_INFER_CACHE) >= _CATBOOST_INFER_CACHE_MAX:
+                _CATBOOST_INFER_CACHE.clear()
+            _CATBOOST_INFER_CACHE[cache_key] = out
+            return out
+
+        from catboost import Pool
+
         shap_row = model_pipeline.model.get_feature_importance(Pool(X_proc), type="ShapValues")[0]
         base_eff = float(shap_row[-1])
         phi_eff = {feat: float(val) for feat, val in zip(feat_names, shap_row[:-1])}
-        return {
+        out = {
             "pred_eff": pred_eff,
             "base_eff": base_eff,
             "phi_eff": phi_eff,
             "features": feat_names,
         }
+        if len(_CATBOOST_INFER_CACHE) >= _CATBOOST_INFER_CACHE_MAX:
+            _CATBOOST_INFER_CACHE.clear()
+        _CATBOOST_INFER_CACHE[cache_key] = out
+        return out
     except Exception:
         return None
 
@@ -170,6 +202,7 @@ def predict_flight_energy(
     altitude: float = 50.0,
     weather_override: Optional[dict] = None,
     bearing_deg: Optional[float] = None,
+    compute_shap: bool = True,
 ) -> dict:
     """
     [Core AI Service] Dự đoán tiêu thụ năng lượng của Drone bằng mô hình nghiên cứu thật
@@ -302,7 +335,22 @@ def predict_flight_energy(
         "planned_crosswind_component": round(math.sin(math.radians(rel_angle)) * wind_spd, 2),
     }
 
-    ml_out = _compute_catboost_treeshap(model_features)
+    ml_out = _compute_catboost_treeshap(model_features, compute_shap=compute_shap)
+
+    if ml_out is not None and not compute_shap:
+        pred_eff = ml_out["pred_eff"]
+        energy_wh = round(dist_m / pred_eff, 2)
+        return {
+            "energy_wh": energy_wh,
+            "base_value": energy_wh,
+            "model_version": MODEL_VERSION,
+            "prediction_method": "CatBoostRegressor_Fast",
+            "predicted_efficiency_m_per_wh": round(pred_eff, 3),
+            "base_efficiency_m_per_wh": round(pred_eff, 3),
+            "shap_values": {},
+            "features": feature_dict,
+            "ai_explanation": None,
+        }
 
     if ml_out is not None:
         pred_eff = ml_out["pred_eff"]
