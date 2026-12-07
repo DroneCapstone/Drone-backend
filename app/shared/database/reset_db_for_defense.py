@@ -769,8 +769,8 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
     for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 11, 12) else 2
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -812,7 +812,7 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
 
     stats["seeded_ready_100_batteries"] = len(ready_100_ids)
     stats["seeded_diverse_charging_batteries"] = len(diverse_payload)
-    stats["hub_1_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 11, 12)}
+    stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
     # 2. Bổ sung hub_supplies dưới ngưỡng tối thiểu lên mức khỏe
     r_sup = conn.execute(
@@ -1374,50 +1374,51 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     )
 
     # 1b. Cân bằng Drone tự do (chưa từng có lịch sử mission & không gắn work_order mở)
-    # để Hub 1 (Bến Thành) luôn có tối thiểu 3 Aurelia X6 Pro (5kg), 2 DJI Matrice 100 (1kg), 2 DJI FlyCart 15 Heavy (10kg)
-    target_hub1_models = [
+    # để Hub 1 (Bến Thành) & Hub 7 (Tân Hưng) luôn có tối thiểu 3 Aurelia X6 Pro (5kg), 2 DJI Matrice 100 (1kg), 2 DJI FlyCart 15 Heavy (10kg)
+    target_demo_models = [
         ("Aurelia X6 Pro", 3),
         ("DJI Matrice 100", 2),
         ("DJI FlyCart 15 Heavy", 2),
     ]
-    for model_name, min_cnt in target_hub1_models:
-        cur_cnt = conn.execute(
-            text("""
-                SELECT COUNT(*) FROM drones
-                WHERE current_hub_id = 1
-                  AND model = :mdl
-                  AND operational_status = 'Available'
-            """),
-            {"mdl": model_name},
-        ).scalar() or 0
-        need = max(0, min_cnt - int(cur_cnt))
-        if need > 0:
-            free_drn_ids = [
-                r[0]
-                for r in conn.execute(
-                    text("""
-                        SELECT d.id FROM drones d
-                        WHERE d.model = :mdl
-                          AND d.operational_status = 'Available'
-                          AND d.current_hub_id IS DISTINCT FROM 1
-                          AND NOT EXISTS (SELECT 1 FROM missions m WHERE m.drone_id = d.id)
-                          AND NOT EXISTS (SELECT 1 FROM work_orders wo WHERE wo.drone_id = d.id AND wo.status IN ('Pending', 'In Progress'))
-                        ORDER BY d.current_hub_id NULLS FIRST, d.id ASC
-                        LIMIT :lim
-                    """),
-                    {"mdl": model_name, "lim": need},
-                ).fetchall()
-            ]
-            if free_drn_ids:
-                r_mv = conn.execute(
-                    text("""
-                        UPDATE drones
-                        SET current_hub_id = 1, battery_level_pct = 100
-                        WHERE id = ANY(:dids)
-                    """),
-                    {"dids": free_drn_ids},
-                )
-                rebalanced_free_drones += r_mv.rowcount
+    for demo_origin_hub in (1, 7):
+        for model_name, min_cnt in target_demo_models:
+            cur_cnt = conn.execute(
+                text("""
+                    SELECT COUNT(*) FROM drones
+                    WHERE current_hub_id = :hid
+                      AND model = :mdl
+                      AND operational_status = 'Available'
+                """),
+                {"hid": demo_origin_hub, "mdl": model_name},
+            ).scalar() or 0
+            need = max(0, min_cnt - int(cur_cnt))
+            if need > 0:
+                free_drn_ids = [
+                    r[0]
+                    for r in conn.execute(
+                        text("""
+                            SELECT d.id FROM drones d
+                            WHERE d.model = :mdl
+                              AND d.operational_status = 'Available'
+                              AND (d.current_hub_id IS NULL OR d.current_hub_id NOT IN (1, 7, 11, 12))
+                              AND NOT EXISTS (SELECT 1 FROM missions m WHERE m.drone_id = d.id)
+                              AND NOT EXISTS (SELECT 1 FROM work_orders wo WHERE wo.drone_id = d.id AND wo.status IN ('Pending', 'In Progress'))
+                            ORDER BY d.current_hub_id NULLS FIRST, d.id ASC
+                            LIMIT :lim
+                        """),
+                        {"mdl": model_name, "lim": need},
+                    ).fetchall()
+                ]
+                if free_drn_ids:
+                    r_mv = conn.execute(
+                        text("""
+                            UPDATE drones
+                            SET current_hub_id = :hid, battery_level_pct = 100
+                            WHERE id = ANY(:dids)
+                        """),
+                        {"hid": demo_origin_hub, "dids": free_drn_ids},
+                    )
+                    rebalanced_free_drones += r_mv.rowcount
 
     # 1c. Đồng bộ vị trí Hub của Pin có lịch sử thay pin/bay (History-Anchored) theo chặng hoàn thành gần nhất
     r_hist_bat = conn.execute(
@@ -1458,7 +1459,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         """)
     ).fetchall()
     if unassigned_bat_rows:
-        target_hub_cycle = [1, 11, 12, 2, 3]
+        target_hub_cycle = [1, 7, 11, 12, 2, 3]
         for idx, (bat_id, _mdl) in enumerate(unassigned_bat_rows):
             conn.execute(
                 text("UPDATE batteries SET current_hub_id = :hid WHERE id = :bid"),
@@ -1466,9 +1467,9 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
             )
             rebalanced_free_bats += 1
 
-    # Bảo đảm Hub 1 (Bến Thành), Hub 11 (Nhà Bè), Hub 12 (Bình Khánh) có tối thiểu 3 pin rảnh Active cho mỗi model chính
+    # Bảo đảm Hub 1 (Bến Thành), Hub 7 (Tân Hưng), Hub 11 (Nhà Bè), Hub 12 (Bình Khánh) có tối thiểu 3 pin rảnh Active cho mỗi model chính
     # bằng cách chỉ dịch chuyển các pin TỰ DO (chưa từng gắn vào mission, mission_legs, work_orders)
-    for target_hub in (1, 11, 12):
+    for target_hub in (1, 7, 11, 12):
         for bat_mdl_like in ("Aurelia UltraPower%", "DJI DB2000%", "DJI TB48D%"):
             cur_bat_cnt = conn.execute(
                 text("""
@@ -1492,7 +1493,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                               AND b.drone_id IS NULL
                               AND b.work_order_id IS NULL
                               AND b.battery_model ILIKE :mdl
-                              AND (b.current_hub_id IS NULL OR b.current_hub_id NOT IN (1, 11, 12))
+                              AND (b.current_hub_id IS NULL OR b.current_hub_id NOT IN (1, 7, 11, 12))
                               AND NOT EXISTS (SELECT 1 FROM missions m WHERE m.battery_id = b.id)
                               AND NOT EXISTS (SELECT 1 FROM mission_legs ml WHERE ml.battery_id = b.id)
                               AND NOT EXISTS (SELECT 1 FROM work_orders wo WHERE wo.battery_id = b.id)
@@ -1510,9 +1511,33 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                     rebalanced_free_bats += r_mv_b.rowcount
 
     stats["reconciled_history_drones"] = restored_drones
-    stats["rebalanced_free_drones_to_hub1"] = rebalanced_free_drones
+    stats["rebalanced_free_drones_to_demo_hubs"] = rebalanced_free_drones
     stats["reconciled_history_batteries"] = reconciled_bats
     stats["rebalanced_free_batteries"] = rebalanced_free_bats
+
+    # ── 1a2. Dọn dữ liệu AutoTest rác & tài khoản test ngoài luồng ──
+    r_clean_rr = conn.execute(
+        text("""
+            DELETE FROM replacement_requests
+            WHERE LOWER(COALESCE(damaged_item_id, '')) LIKE '%test%'
+               OR LOWER(COALESCE(reason, '')) LIKE '%autotest%'
+        """)
+    )
+    stats["deleted_autotest_replacements"] = r_clean_rr.rowcount
+
+    test_acc = conn.execute(
+        text("""
+            SELECT id FROM accounts
+            WHERE email = 'xelantruotbang@yopmail.com'
+              AND NOT EXISTS (SELECT 1 FROM orders WHERE customer_id = accounts.id)
+        """)
+    ).scalar()
+    if test_acc:
+        conn.execute(text("DELETE FROM notifications WHERE user_id = :uid"), {"uid": str(test_acc)})
+        conn.execute(text("DELETE FROM activity_logs WHERE user_id = :uid"), {"uid": str(test_acc)})
+        conn.execute(text("DELETE FROM saved_addresses WHERE customer_id = :uid"), {"uid": str(test_acc)})
+        conn.execute(text("DELETE FROM accounts WHERE id = :uid"), {"uid": str(test_acc)})
+    stats["deleted_test_account_xelantruotbang"] = 1 if test_acc else 0
 
     # ── 1b. Xóa TOÀN BỘ đơn dở dang / quá hạn từ baseline (PENDING, AWAITING_DROP_OFF, AT_HUB)
     #        kèm các mission Scheduled cũ của chúng để màn hình Operator/Tech sạch bóng Overdue ──
@@ -1583,8 +1608,8 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
     for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 11, 12) else 2
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -1626,7 +1651,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
 
     stats["seeded_ready_100_batteries"] = len(ready_100_ids)
     stats["seeded_diverse_charging_batteries"] = len(diverse_payload)
-    stats["hub_1_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 11, 12)}
+    stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
     r_sup = conn.execute(
         text("""
@@ -2505,7 +2530,7 @@ def run_reset(
             "\n[CHẾ ĐỘ DEMO-STABILIZE — MỤC 7 (STABILIZE LIVE DB + TRACEABLE SEED + FIRST-FLIGHT INCIDENT)]"
             "\n  - GIỮ NGUYÊN: Toàn bộ Master Data, 205 Drones, 211+ Pin, 23 missions hoàn thành, ratings, work_orders, replacement_requests."
             f"\n  - XÓA OVERDUE: {len(ov_preview)} đơn AT_HUB quá hạn ({', '.join(ov_preview) if ov_preview else 'không có'})."
-            "\n  - SEED AT_HUB: Đúng 1 đơn phụ duy nhất tại Relay Hub Nha Be (11) -> Binh Khanh (12) (1.5 kg, NORMAL, PAID) để gộp khi FE tạo đơn 2.5 kg EXPRESS Ben Thanh (1) -> Binh Khanh (12) với Drone 5 kg."
+            "\n  - SEED AT_HUB: Đúng 1 đơn phụ duy nhất tại Relay Hub Nha Be (11) -> Binh Khanh (12) (1.5 kg, NORMAL, PAID) để gộp khi FE tạo đơn 2.5 kg EXPRESS Tan Hung (7) -> Binh Khanh (12) (hoặc Ben Thanh -> Binh Khanh) với Drone 5 kg."
             "\n  - SEED PIN   : 4 viên pin mới chưa phân bổ (2x DJI DB2000, 1x Aurelia UltraPower 12S, 1x DJI TB48D) -> Added this week = 4."
             "\n  - SEED REFUND: 3 đơn REFUNDED đủ nguồn gốc (1 sự cố 100%, 1 WEATHER_SAFETY + Open-Meteo, 1 OPERATOR_DECISION + SLA violation)."
             "\n  - SEED FAILED: 2 mission Failed đã đóng kín (Incident Closed, Alert Resolved, WorkOrder Completed, không khóa đội bay)."
