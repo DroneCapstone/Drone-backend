@@ -580,7 +580,8 @@ async def approve_request(
             quantity_delta=-req.quantity_needed, reason=SupplyTxnReason.REPAIR_USE,
             performed_by=user.id, reference_id=str(req.id),
             note=f"Admin approved request #{req.id}: {req.quantity_needed}x "
-                 f"{cat.name if cat else '?'} for drone {req.drone_id or 'N/A'}",
+                 f"{cat.name if cat else 'part'}"
+                 f"{f' for drone {req.drone_id}' if req.drone_id else ''}",
             created_at=now,
         ))
         # DEF-06: báo Technician đã gửi đề xuất (cùng transaction với việc trừ kho).

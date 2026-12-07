@@ -197,7 +197,8 @@ async def create_parts_request(
             hub_id=hub_id, part_category_id=body.part_category_id,
             quantity_delta=-body.quantity_needed, reason=SupplyTxnReason.REPAIR_USE,
             performed_by=user.id, reference_id=str(req.id),
-            note=f"Auto-approved: used for drone {body.drone_id or 'N/A'}",
+            note=(f"Auto-approved from hub stock for repair of drone {body.drone_id} (request #{req.id})"
+                  if body.drone_id else f"Auto-approved from hub stock for parts request #{req.id}"),
             created_at=now,
         ))
 
