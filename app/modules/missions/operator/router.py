@@ -2957,18 +2957,24 @@ async def compute_mission_routes_internal(
         soft_avoid: Optional[set[int]] = None,
     ) -> Optional[dict]:
         used_tuples = {tuple(p) for p in used_paths if p}
-        edge_candidates: list[tuple[int, int]] = []
+        edge_sets_to_try: list[set[tuple[int, int]]] = []
+        # 1. Thử chặn đồng thời toàn bộ cạnh xuất phát của các tuyến đã chọn (để tìm Hub trung gian thứ 3 khác hẳn)
+        first_edges = {(p[0], p[1]) for p in used_paths if len(p) >= 2}
+        if len(first_edges) >= 2:
+            edge_sets_to_try.append(first_edges)
+        # 2. Thử chặn từng cạnh đơn lẻ của các tuyến đã chọn
+        seen_single: set[tuple[int, int]] = set()
         for p in used_paths:
             if len(p) >= 2:
                 for i in range(len(p) - 1):
                     edge = (p[i], p[i + 1])
-                    if edge not in edge_candidates:
-                        edge_candidates.append(edge)
+                    if edge not in seen_single:
+                        seen_single.add(edge)
+                        edge_sets_to_try.append({edge})
 
         best_cand: Optional[dict] = None
-        for blk_edge in edge_candidates:
-            blk_set = set(initial_blocked or set())
-            blk_set.add(blk_edge)
+        for blk_edges in edge_sets_to_try:
+            blk_set = set(initial_blocked or set()) | blk_edges
             cand = await _find_feasible_multi_hop_route(
                 mode="energy",
                 speed_mps=speed_mps,
