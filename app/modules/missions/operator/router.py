@@ -2398,6 +2398,7 @@ async def compute_mission_routes_internal(
                     altitude=altitude,
                     weather_override=_plan_weather_override,
                     bearing_deg=_seg_bearing(curr_h, n_hub),
+                    compute_shap=False,
                 )
                 energy_wh = pred["energy_wh"]
 
@@ -2472,7 +2473,13 @@ async def compute_mission_routes_internal(
                 h2.latitude or 0, h2.longitude or 0
             )
             e = predict_flight_energy_cached(
-                d, payload, speed=speed, altitude=altitude, bearing_deg=_seg_bearing(h1, h2)
+                d,
+                payload,
+                speed=speed,
+                altitude=altitude,
+                weather_override=_plan_weather_override,
+                bearing_deg=_seg_bearing(h1, h2),
+                compute_shap=False,
             )["energy_wh"]
             total_dist += d
             total_energy += e
@@ -2990,6 +2997,8 @@ async def compute_mission_routes_internal(
                 and tuple(cand.get("path") or []) not in used_tuples
                 and (dist_direct <= 0 or float(cand.get("distanceKm") or 0.0) <= dist_direct * 1.75)
             ):
+                if not cand.get("has_bad_weather"):
+                    return cand
                 if best_cand is None or (
                     1 if cand.get("has_bad_weather") else 0,
                     len(cand.get("path") or []),
