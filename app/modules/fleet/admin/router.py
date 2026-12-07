@@ -1763,6 +1763,27 @@ async def get_admin_drone_battery_history(
         for leg in legs:
             if leg.from_hub_id: hub_ids.add(leg.from_hub_id)
             if leg.to_hub_id: hub_ids.add(leg.to_hub_id)
+
+    # ── 6. Lấy actual_start_battery_pct từ telemetry_logs ───────────────────
+    # Query điểm telemetry đầu tiên của mỗi mission → battery_pct thực tế lúc cất cánh
+    # Đây là nguồn dữ liệu cố định duy nhất (không bị ảnh hưởng bởi sạc/dùng lại sau này)
+    from app.modules.missions.models import TelemetryLog
+    tel_start_map: dict[str, int] = {}  # mission_id → battery_pct lúc bắt đầu
+    if mission_ids:
+        tel_start_res = await db.execute(
+            select(
+                TelemetryLog.mission_id,
+                TelemetryLog.battery_pct,
+            )
+            .distinct(TelemetryLog.mission_id)
+            .where(
+                TelemetryLog.mission_id.in_(mission_ids),
+                TelemetryLog.battery_pct.isnot(None),
+            )
+            .order_by(TelemetryLog.mission_id, TelemetryLog.timestamp.asc())
+        )
+        for row in tel_start_res.all():
+            tel_start_map[row[0]] = int(round(row[1]))
     hub_map: dict[int, str] = {}
     if hub_ids:
         hubs = await db.execute(select(Hub).where(Hub.id.in_(list(hub_ids))))
@@ -2435,6 +2456,8 @@ async def get_global_battery_history(
             d = swap_log.details_json if swap_log else {}
             tech_id = (swap_log.user_id if swap_log else None) or mission.arrival_confirmed_by
             bat = bat_map.get(bat_id) if bat_id else None
+            # actual_start_battery_pct: lấy từ telemetry đầu tiên của mission (cố định, không đổi dù pin được sạc/dùng lại)
+            actual_start_pct = tel_start_map.get(str(mission.id))
             return {
                 "action": "swap" if is_swap else "install",
                 "stage": "BATTERY_SWAPPED" if is_swap else "BATTERY_INSTALLED_ON_DRONE",
@@ -2452,6 +2475,7 @@ async def get_global_battery_history(
                 "battery_model": bat.battery_model if bat else None,
                 "removed_battery_id": d.get("removed_battery_id"),
                 "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
+                "actual_start_battery_pct": actual_start_pct,  # % pin thực tế lúc cất cánh (từ telemetry, cố định lịch sử)
                 "battery_pct_end": mission.battery_charge_at_arrival if (not legs or seq_no == len(legs)) else None,
                 "leg_started_at": started_at.isoformat() if started_at else None,
                 "leg_completed_at": completed_at.isoformat() if completed_at else None,
