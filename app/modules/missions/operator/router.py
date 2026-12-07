@@ -2947,43 +2947,56 @@ async def compute_mission_routes_internal(
 
         return weather_tolerant_fallback
 
-    # ── 1. Tuyến 1: Tiết kiệm năng lượng (Adaptive: ưu tiên 10 m/s • 45m, tự hạ 9 m/s • 40m nếu giảm trạm/tiết kiệm rõ rệt) ──
-    r_direct_eco = _build_direct_route_data(10.0, 45.0, "Energy Saver", is_fast=False)
-    eng_chosen = None
-    if effective_leg1_safe_wh <= 0 or e_direct <= effective_leg1_safe_wh:
-        eng_chosen = r_direct_eco
-    else:
-        eng_10 = await _find_feasible_multi_hop_route(
-            mode="energy",
-            speed_mps=10.0,
-            altitude_m=45.0,
-            profile_name="Energy Saver Relay",
-            allow_direct=False,
-        )
-        r_direct_eco_9 = _build_direct_route_data(9.0, 40.0, "Energy Saver", is_fast=False)
-        if r_direct_eco_9["predictedEnergyWh"] <= effective_leg1_safe_wh:
-            eng_chosen = r_direct_eco_9
-        elif eng_10 is None or len(eng_10.get("path") or []) >= 4:
-            eng_9 = await _find_feasible_multi_hop_route(
-                mode="energy",
-                speed_mps=9.0,
-                altitude_m=40.0,
-                profile_name="Energy Saver Relay",
-                allow_direct=False,
-            )
-            if eng_9 and (
-                eng_10 is None
-                or len(eng_9.get("path") or []) < len(eng_10.get("path") or [])
-                or float(eng_9.get("predictedEnergyWh") or 0.0) <= float(eng_10.get("predictedEnergyWh") or 0.0) * 0.97
-            ):
-                eng_chosen = eng_9
-            else:
-                eng_chosen = eng_10
-        else:
-            eng_chosen = eng_10
-    raw_routes.append({"key": "ENG", "type": "energy", "data": eng_chosen or r_direct_eco})
+    # ── Helper tìm hành lang đi qua tổ hợp Hub KHÁC bằng cách chặn từng cạnh của các path đã chọn ──
+    async def _find_distinct_corridor_route(
+        used_paths: list[list[int]],
+        speed_mps: float,
+        altitude_m: float,
+        profile_name: str,
+        initial_blocked: Optional[set[tuple[int, int]]] = None,
+        soft_avoid: Optional[set[int]] = None,
+    ) -> Optional[dict]:
+        used_tuples = {tuple(p) for p in used_paths if p}
+        edge_candidates: list[tuple[int, int]] = []
+        for p in used_paths:
+            if len(p) >= 2:
+                for i in range(len(p) - 1):
+                    edge = (p[i], p[i + 1])
+                    if edge not in edge_candidates:
+                        edge_candidates.append(edge)
 
-    # ── 2. Tuyến 2: Ưu tiên thời gian nhanh nhất (Adaptive Joint Speed–Relay Optimization) ──
+        best_cand: Optional[dict] = None
+        for blk_edge in edge_candidates:
+            blk_set = set(initial_blocked or set())
+            blk_set.add(blk_edge)
+            cand = await _find_feasible_multi_hop_route(
+                mode="energy",
+                speed_mps=speed_mps,
+                altitude_m=altitude_m,
+                profile_name=profile_name,
+                allow_direct=False,
+                initial_blocked_edges=blk_set,
+                soft_avoid_nodes=soft_avoid,
+                avoid_bad_weather=True,
+            )
+            if (
+                cand
+                and tuple(cand.get("path") or []) not in used_tuples
+                and (dist_direct <= 0 or float(cand.get("distanceKm") or 0.0) <= dist_direct * 1.75)
+            ):
+                if best_cand is None or (
+                    1 if cand.get("has_bad_weather") else 0,
+                    len(cand.get("path") or []),
+                    float(cand.get("predictedEnergyWh") or 999999.0),
+                ) < (
+                    1 if best_cand.get("has_bad_weather") else 0,
+                    len(best_cand.get("path") or []),
+                    float(best_cand.get("predictedEnergyWh") or 999999.0),
+                ):
+                    best_cand = cand
+        return best_cand
+
+    # ── 1. Tuyến 2 tính trước: Ưu tiên thời gian nhanh nhất (Adaptive Joint Speed–Relay Optimization) ──
     r_direct_fast = _build_direct_route_data(
         15.0, 60.0, "Express Fast", is_fast=True, baseline_eco_dur=t_eco
     )
@@ -3034,21 +3047,79 @@ async def compute_mission_routes_internal(
         if fast_candidates:
             fast_chosen = min(fast_candidates, key=_fast_rank_key)
 
-    raw_routes.append({"key": "FAST", "type": "fastest", "data": fast_chosen or r_direct_fast})
+    fast_final = fast_chosen or r_direct_fast
+
+    # ── 2. Tuyến 1: Tiết kiệm năng lượng thực sự (quét dải tốc độ để không bị FAST áp đảo; nếu trùng & không tiết kiệm hơn -> đổi hành lang khác) ──
+    r_direct_eco = _build_direct_route_data(10.0, 45.0, "Energy Saver", is_fast=False)
+    eng_chosen = None
+    eco_direct_cands = []
+    for eco_spd, eco_alt in [(9.0, 40.0), (10.0, 45.0), (11.5, 50.0), (12.5, 50.0), (13.5, 55.0)]:
+        d_c = r_direct_eco if (eco_spd == 10.0 and eco_alt == 45.0) else _build_direct_route_data(eco_spd, eco_alt, "Energy Saver", is_fast=False)
+        if effective_leg1_safe_wh <= 0 or float(d_c["predictedEnergyWh"]) <= effective_leg1_safe_wh:
+            eco_direct_cands.append(d_c)
+
+    if eco_direct_cands:
+        eng_chosen = min(eco_direct_cands, key=lambda c: (float(c["predictedEnergyWh"]), int(c["predictedDurationMin"])))
+    else:
+        eco_mh_cands: list[dict] = []
+        for eco_spd, eco_alt in [(10.0, 45.0), (11.5, 50.0), (12.5, 50.0), (9.0, 40.0)]:
+            mh_e = await _find_feasible_multi_hop_route(
+                mode="energy",
+                speed_mps=eco_spd,
+                altitude_m=eco_alt,
+                profile_name="Energy Saver Relay",
+                allow_direct=False,
+            )
+            if mh_e:
+                eco_mh_cands.append(mh_e)
+        if eco_mh_cands:
+            eng_chosen = min(
+                eco_mh_cands,
+                key=lambda c: (
+                    1 if c.get("has_bad_weather") else 0,
+                    len(c.get("path") or []),
+                    float(c.get("predictedEnergyWh") or 999999.0),
+                    int(c.get("predictedDurationMin") or 999999),
+                ),
+            )
+
+    # Chống nghịch lý Pareto: nếu ENG trùng dãy Hub với FAST nhưng KHÔNG tiết kiệm Wh hơn FAST
+    # -> tìm 1 hành lang đi qua Hub khác để Operator có lựa chọn thực sự khác biệt thay vì 1 thẻ vừa chậm vừa tốn pin hơn.
+    if eng_chosen and fast_final and (eng_chosen.get("path") == fast_final.get("path")):
+        eng_e = float(eng_chosen.get("predictedEnergyWh") or 0.0)
+        fast_e = float(fast_final.get("predictedEnergyWh") or 0.0)
+        eng_t = int(eng_chosen.get("predictedDurationMin") or 0)
+        fast_t = int(fast_final.get("predictedDurationMin") or 0)
+        if eng_e >= fast_e and eng_t >= fast_t:
+            alt_eng = await _find_distinct_corridor_route(
+                used_paths=[fast_final.get("path") or []],
+                speed_mps=10.0,
+                altitude_m=45.0,
+                profile_name="Energy Saver Alternate Relay",
+            )
+            if alt_eng:
+                eng_chosen = alt_eng
+            else:
+                eng_chosen = None  # Không có hành lang khác & bị FAST áp đảo hoàn toàn -> loại bỏ thẻ nghịch lý
+
+    if eng_chosen is not None:
+        raw_routes.append({"key": "ENG", "type": "energy", "data": eng_chosen})
+    raw_routes.append({"key": "FAST", "type": "fastest", "data": fast_final})
 
     # ── 3. Tuyến 3: Hành lang thay thế an toàn khác Hub (DETOUR), Điều phối (DISPATCH) hoặc An toàn tốc độ thấp (SAFE) ──
     detour_candidates = []
     in_corridor_hubs = list(corridor_geo_candidates)
-    eng_data_chosen = raw_routes[0]["data"]
-    fast_data_chosen = raw_routes[1]["data"]
+    eng_data_chosen = eng_chosen or fast_final
+    fast_data_chosen = fast_final
     eng_path = eng_data_chosen.get("path") or []
     fast_path = fast_data_chosen.get("path") or []
+    used_path_tuples = {tuple(r["data"].get("path") or []) for r in raw_routes if r.get("data")}
     eng_mid_nodes = set(eng_path[1:-1])
     fast_mid_nodes = set(fast_path[1:-1])
     eng_is_multi_hop = len(eng_path) >= 3
 
     primary_bad_edges_45m: set[tuple[int, int]] = set()
-    for r_entry in raw_routes[:2]:
+    for r_entry in raw_routes:
         for leg_d in r_entry["data"].get("legs_detail", []):
             h_from = hub_dict.get(leg_d.get("from_hub_id"))
             h_to = hub_dict.get(leg_d.get("to_hub_id"))
@@ -3063,8 +3134,8 @@ async def compute_mission_routes_internal(
         detour_spd, detour_alt = 10.0, 45.0
 
     for mid_h, d1, d2 in detour_geo_candidates:
-        # Không lặp lại đúng hub trung gian mà tuyến ENG đã chọn
-        if eng_is_multi_hop and mid_h.id in eng_mid_nodes:
+        cand_path = [origin_hub.id, mid_h.id, dest_hub.id]
+        if tuple(cand_path) in used_path_tuples:
             continue
         mid_energy = hub_best_energy_wh.get(mid_h.id, 0.0)
         mid_wait = hub_wait_times.get(mid_h.id, float('inf'))
@@ -3072,7 +3143,7 @@ async def compute_mission_routes_internal(
             continue
 
         cand = await _build_multi_hop_relay_route_data(
-            path=[origin_hub.id, mid_h.id, dest_hub.id],
+            path=cand_path,
             wait_min=int(mid_wait) if mid_wait != float('inf') else 0,
             is_fallback=False,
             speed_mps=detour_spd,
@@ -3086,88 +3157,70 @@ async def compute_mission_routes_internal(
             continue
         detour_candidates.append(cand)
 
-    # Ưu tiên trạm trung chuyển thời tiết an toàn và khác hành lang tuyến chính trước
-    detour_candidates = [c for c in detour_candidates if c.get("path") != eng_path]
+    # Ưu tiên trạm trung chuyển thời tiết an toàn và khác hoàn toàn dãy Hub đã chọn
+    detour_candidates = [c for c in detour_candidates if tuple(c.get("path") or []) not in used_path_tuples]
     detour_candidates.sort(
         key=lambda x: (
             1 if x.get("has_bad_weather") else 0,
-            1 if x.get("path") == fast_path else 0,
             x.get("cost_metric", 0),
         )
     )
 
     has_distinct_safe_one_hop = any(
         not c.get("has_bad_weather")
-        and c.get("path") != eng_path
+        and tuple(c.get("path") or []) not in used_path_tuples
         for c in detour_candidates
     )
     if not has_distinct_safe_one_hop:
-        hard_excl = eng_mid_nodes if eng_is_multi_hop else None
-        soft_excl = (fast_mid_nodes - eng_mid_nodes) if eng_is_multi_hop else fast_mid_nodes
-        mh_detour = await _find_feasible_multi_hop_route(
-            mode="energy",
+        soft_excl = (fast_mid_nodes | eng_mid_nodes)
+        mh_detour = await _find_distinct_corridor_route(
+            used_paths=[list(p) for p in used_path_tuples],
             speed_mps=detour_spd,
             altitude_m=detour_alt,
             profile_name="Alternate Corridor Relay",
-            allow_direct=False,
-            initial_blocked_edges=primary_bad_edges_45m,
-            soft_avoid_nodes=soft_excl,
-            hard_exclude_nodes=hard_excl,
-            avoid_bad_weather=True,
+            initial_blocked=primary_bad_edges_45m,
+            soft_avoid=soft_excl,
         )
         if not mh_detour and primary_bad_edges_45m:
-            mh_detour = await _find_feasible_multi_hop_route(
-                mode="energy",
+            mh_detour = await _find_distinct_corridor_route(
+                used_paths=[list(p) for p in used_path_tuples],
                 speed_mps=detour_spd,
                 altitude_m=detour_alt,
                 profile_name="Alternate Corridor Relay",
-                allow_direct=False,
-                soft_avoid_nodes=soft_excl,
-                hard_exclude_nodes=hard_excl,
-                avoid_bad_weather=True,
+                soft_avoid=soft_excl,
             )
-        if (
-            mh_detour
-            and mh_detour.get("path") != eng_path
-            and (dist_direct <= 0 or float(mh_detour.get("distanceKm") or 0.0) <= dist_direct * 1.75)
-        ):
+        if mh_detour and tuple(mh_detour.get("path") or []) not in used_path_tuples:
             detour_candidates.append(mh_detour)
             detour_candidates.sort(
                 key=lambda x: (
                     1 if x.get("has_bad_weather") else 0,
-                    1 if x.get("path") == fast_path else 0,
                     x.get("cost_metric", 0),
                 )
             )
 
     if detour_candidates:
-        # Trường hợp 1: Tồn tại hành lang trung chuyển khác Hub đủ pin -> Tuyến 3 DETOUR
+        # Trường hợp 1: Tồn tại hành lang trung chuyển khác dãy Hub đủ pin -> Tuyến 3 DETOUR
         best_detour = detour_candidates[0]
         raw_routes.append({"key": "DETOUR", "type": "detour", "data": best_detour})
     elif not eng_is_multi_hop and in_corridor_hubs:
-        # ENG đi thẳng (hoặc hub trung gian thiếu pin) -> hiển thị đường relay để cảnh báo/so sánh
+        # Tuyến chính đi thẳng -> hiển thị đường relay gần nhất nếu khác dãy Hub
         nearest_mid, _, _ = min(in_corridor_hubs, key=lambda item: item[1] + item[2])
-        fallback_detour = await _build_multi_hop_relay_route_data(
-            path=[origin_hub.id, nearest_mid.id, dest_hub.id],
-            wait_min=0,
-            is_fallback=True,
-            speed_mps=detour_spd,
-            altitude_m=detour_alt,
-            profile_name="Alternate Corridor Relay",
-        )
-        raw_routes.append({"key": "DETOUR", "type": "detour", "data": fallback_detour})
+        fb_path = [origin_hub.id, nearest_mid.id, dest_hub.id]
+        if tuple(fb_path) not in used_path_tuples:
+            fallback_detour = await _build_multi_hop_relay_route_data(
+                path=fb_path,
+                wait_min=0,
+                is_fallback=True,
+                speed_mps=detour_spd,
+                altitude_m=detour_alt,
+                profile_name="Alternate Corridor Relay",
+            )
+            raw_routes.append({"key": "DETOUR", "type": "detour", "data": fallback_detour})
     elif eng_is_multi_hop:
-        # Đồ thị Hub chỉ có 1 hành lang khả thi duy nhất (không có trạm vòng hợp lý khác):
-        # Cấm nhân bản ENG -> chuyển Tuyến 3 sang cấu hình an toàn tốc độ thấp (8.0 m/s ~ 29 km/h • 40m)
-        safe_relay_data = await _build_multi_hop_relay_route_data(
-            path=list(eng_path),
-            wait_min=int(eng_data_chosen.get("wait_time") or 0),
-            is_fallback=False,
-            speed_mps=8.0,
-            altitude_m=40.0,
-            profile_name="Safe Low-Speed Relay",
-        )
-        raw_routes.append({"key": "DETOUR", "type": "safe", "data": safe_relay_data})
+        # Đồ thị Hub thực sự không còn bất kỳ hành lang nào khác đạt <= 80% pin:
+        # Chỉ thêm Safe Low-Speed Relay nếu chưa có tuyến nào trùng dãy Hub hoặc thực sự tối ưu dự trữ pin hơn tuyến hiện có,
+        # ngược lại bỏ qua để không lặp lại nhiều thẻ cùng dãy Hub vô nghĩa.
+        pass
     else:
         # Không có trạm trung gian nào nằm giữa đường bay (các trạm khác đều xa hơn Hub đích)
         # -> Tuyệt đối không vẽ đường vòng vô lý! Thay bằng Trường hợp 2: Điều phối Drone từ trạm lân cận gần nhất
