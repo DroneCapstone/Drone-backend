@@ -414,8 +414,8 @@ async def _consume_db_first_flight_incident_flag(
     Kiểm tra và tiêu thụ 1 lần duy nhất cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs`
     (được nạp bởi `reset_db_for_defense.py`).
     - Chỉ kích hoạt ở chặng cuối sắp tới Hub đích (`is_final_leg=True`, ~85% chặng bay).
-    - Mặc định kịch bản: `FAILSAFE_RTH` + `PROPELLER_DAMAGE` (hư cánh nhưng vẫn bay an toàn
-      về đáp tại Hub gần nhất = Hub đích).
+    - Mặc định kịch bản: `FAILSAFE_RTH` + `MOTOR_ANOMALY` (bất thường rung động cơ / lực đẩy nhưng vẫn bay an toàn
+      về đáp tại Hub gần nhất = Hub đích để Technician kiểm tra vật lý và kết luận nguyên nhân gốc).
     - Sau khi tiêu thụ 1 lần, các chuyến bay tiếp theo tự động thành công 100%.
     """
     if not is_final_leg:
@@ -447,7 +447,7 @@ async def _consume_db_first_flight_incident_flag(
             armed_severity = str(details.get("severity") or "High")
             armed_step = details.get("trigger_step")
             trigger_ratio = float(details.get("trigger_ratio") or 0.85)
-            defect_type = str(details.get("defect_type") or "PROPELLER_DAMAGE").strip().upper()
+            defect_type = str(details.get("defect_type") or "MOTOR_ANOMALY").strip().upper()
             force_dest_hub = bool(details.get("force_dest_hub", True))
 
             details["armed"] = False
@@ -757,7 +757,9 @@ async def _trigger_incident(
             now_tz = get_vn_datetime()
             now_naive = get_vn_naive_datetime()
             is_divert = bool(from_hub and return_hub.id != from_hub.id)
-            is_propeller = str(defect_type or "").upper() == "PROPELLER_DAMAGE"
+            defect_upper = str(defect_type or "").upper()
+            is_motor_anomaly = defect_upper == "MOTOR_ANOMALY"
+            is_propeller = defect_upper == "PROPELLER_DAMAGE"
 
             # 1. Chuyển mission → INCIDENT_RETURN và cập nhật Hub hạ cánh khẩn cấp (nearest hub = dest hub)
             mission.status = MissionStatus.INCIDENT_RETURN
@@ -784,30 +786,45 @@ async def _trigger_incident(
                 select(Incident).where(Incident.mission_id == str(mission_id)).limit(1)
             )
             existing_inc = inc_res.scalars().first()
-            tag = "[PROPELLER DAMAGE — FAILSAFE DIVERT]" if is_propeller else (
-                "[FAILSAFE DIVERT]" if is_divert else "[FAILSAFE RTH]"
-            )
-            action_phrase = "safely continuing at reduced thrust to nearest hub" if is_propeller else (
-                "diverting to nearest hub" if is_divert else "returning to"
-            )
-            checklist_lines = (
-                "\nInspection Checklist:\n"
-                "✓ Inspect all propeller blades for cracks, chips, or warping\n"
-                "✓ Check propeller hub mount and locking nut torque\n"
-                "✓ Verify motor shaft balance and vibration levels\n"
-                "✓ Perform post-replacement hover stability test"
-            ) if is_propeller else ""
-
-            inc_desc = (
-                f"{tag} Propeller blade damage & abnormal vibration detected approaching {return_hub.name} "
-                f"at GPS ({incident_lat:.5f}, {incident_lng:.5f}) — Drone remains controllable and is "
-                f"{action_phrase} ({return_hub.name}). Weather (Open-Meteo): {weather_summary}.{checklist_lines}"
-                if is_propeller
-                else (
+            if is_motor_anomaly:
+                tag = "[MOTOR ANOMALY — FAILSAFE DIVERT]"
+                action_phrase = "safely continuing at reduced thrust to nearest hub"
+                checklist_lines = (
+                    "\nInitial Inspection Checklist:\n"
+                    "✓ Inspect motor mounts, ESC telemetry logs, and rotor shaft balance\n"
+                    "✓ Visually check all propeller blades for hairline cracks, chips, or impact damage\n"
+                    "✓ Verify motor current draw and vibration levels on ground bench check\n"
+                    "✓ Identify root cause and replace any damaged rotor/propulsion component"
+                )
+                inc_desc = (
+                    f"{tag} Abnormal motor vibration & thrust imbalance detected (Motor/ESC telemetry anomaly) "
+                    f"approaching {return_hub.name} at GPS ({incident_lat:.5f}, {incident_lng:.5f}) — "
+                    f"Drone remains controllable and is {action_phrase} ({return_hub.name}). "
+                    f"Physical inspection required upon landing. Weather (Open-Meteo): {weather_summary}.{checklist_lines}"
+                )
+            elif is_propeller:
+                tag = "[PROPELLER DAMAGE — FAILSAFE DIVERT]"
+                action_phrase = "safely continuing at reduced thrust to nearest hub"
+                checklist_lines = (
+                    "\nInspection Checklist:\n"
+                    "✓ Inspect all propeller blades for cracks, chips, or warping\n"
+                    "✓ Check propeller hub mount and locking nut torque\n"
+                    "✓ Verify motor shaft balance and vibration levels\n"
+                    "✓ Perform post-replacement hover stability check"
+                )
+                inc_desc = (
+                    f"{tag} Propeller blade damage & abnormal vibration detected approaching {return_hub.name} "
+                    f"at GPS ({incident_lat:.5f}, {incident_lng:.5f}) — Drone remains controllable and is "
+                    f"{action_phrase} ({return_hub.name}). Weather (Open-Meteo): {weather_summary}.{checklist_lines}"
+                )
+            else:
+                tag = "[FAILSAFE DIVERT]" if is_divert else "[FAILSAFE RTH]"
+                action_phrase = "diverting to nearest hub" if is_divert else "returning to"
+                checklist_lines = ""
+                inc_desc = (
                     f"{tag} Incident automatically detected at ({incident_lat:.5f}, {incident_lng:.5f}) — "
                     f"Drone {action_phrase} {return_hub.name}. Weather (Open-Meteo): {weather_summary}."
                 )
-            )
 
             inc_id = existing_inc.id if existing_inc else None
             if not existing_inc:
@@ -828,13 +845,23 @@ async def _trigger_incident(
                 await db.flush()
                 inc_id = new_inc.id
 
-            # Tạo MaintenanceAlert & ActivityLog cho kịch bản hư cánh quạt để Technician mở Work Order thay cánh
-            if is_propeller and mission.drone_id:
+            # Tạo MaintenanceAlert & ActivityLog để Technician tiếp nhận & kiểm tra xác định nguyên nhân gốc
+            if (is_motor_anomaly or is_propeller) and mission.drone_id:
+                alert_defect_label = (
+                    "MOTOR_ANOMALY (Abnormal motor vibration & thrust imbalance — physical inspection required)"
+                    if is_motor_anomaly
+                    else "PROPELLER_DAMAGE (Propeller blade crack/vibration)"
+                )
+                alert_title = (
+                    f"Motor vibration / thrust anomaly — safe landing at {return_hub.name} (Drone {mission.drone_id})"
+                    if is_motor_anomaly
+                    else f"Propeller damage — safe landing at {return_hub.name} (Drone {mission.drone_id})"
+                )
                 alert_desc = (
                     f"Mission: {mission_id}\n"
                     f"Order: {mission.order_id or 'N/A'}\n"
                     f"Drone: {mission.drone_id}\n"
-                    f"Defect Type: PROPELLER_DAMAGE (Propeller blade crack/vibration)\n"
+                    f"Defect Type: {alert_defect_label}\n"
                     f"Location: GPS ({incident_lat:.5f}, {incident_lng:.5f})\n"
                     f"Landing Hub: {return_hub.name}\n"
                     f"Weather (Open-Meteo): {weather_summary}{checklist_lines}"
@@ -844,7 +871,7 @@ async def _trigger_incident(
                     source="Incident",
                     incident_id=inc_id,
                     mission_id=str(mission_id),
-                    title=f"Propeller damage — safe landing at {return_hub.name} (Drone {mission.drone_id})",
+                    title=alert_title,
                     description=alert_desc[:1000],
                     status="Pending",
                     created_at=now_naive,

@@ -84,6 +84,9 @@ MASTER_TABLES = [
     "part_categories",
     "hub_supplies",
     "maintenance_schedules",
+    "drone_observation_only",
+    "drone_iot_latest",
+    "drone_iot_history",
 ]
 
 # Nhóm B: Đội bay & Pin (KHÔNG BAO GIỜ XÓA — giữ nguyên toàn bộ thiết bị tại tất cả các Hub,
@@ -263,7 +266,9 @@ def _seed_demo_incident_mission(
     drone = conn.execute(
         text("""
             SELECT id, name, model, max_speed FROM drones
-            WHERE current_hub_id = :hid AND operational_status = 'Available'
+            WHERE current_hub_id = :hid
+              AND operational_status = 'Available'
+              AND id NOT IN (SELECT drone_id FROM drone_observation_only)
             ORDER BY CASE WHEN model = 'DJI Matrice 100' THEN 0 ELSE 1 END, id ASC
             LIMIT 1
         """),
@@ -768,9 +773,16 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 7, 11, 12) else 2
+    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
+        # Khanh Hoi Hub (5): đặt pin Aurelia ở 88% (chờ sạc ~15p, vẫn đủ 80% bay kể cả trời mưa) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
+        if hid == 5 and "aurelia" in bmdl.lower():
+            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
+            for bid in bat_ids:
+                diverse_payload.append({"id": bid, "pct": 88})
+                st["near_full_80_99"] += 1
+            continue
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -961,7 +973,7 @@ def _arm_first_flight_incident_flag(conn, mode: str) -> int:
     details = {
         "armed": True,
         "incident_type": "FAILSAFE_RTH",
-        "defect_type": "PROPELLER_DAMAGE",
+        "defect_type": "MOTOR_ANOMALY",
         "severity": "High",
         "trigger_ratio": 0.85,
         "force_dest_hub": True,
@@ -975,7 +987,7 @@ def _arm_first_flight_incident_flag(conn, mode: str) -> int:
                 'reset_db_for_defense',
                 'INFO',
                 'ARM_FIRST_FLIGHT_INCIDENT',
-                'Armed first-flight PROPELLER_DAMAGE incident near destination hub (safe landing at dest hub)',
+                'Armed first-flight MOTOR_ANOMALY incident near destination hub (safe landing at dest hub)',
                 CAST(:details AS jsonb),
                 :now_tz
             )
@@ -1355,6 +1367,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                   SELECT drone_id FROM work_orders
                   WHERE drone_id IS NOT NULL AND status IN ('Pending', 'In Progress')
               )
+              AND d.id NOT IN (SELECT drone_id FROM drone_observation_only)
         """)
     )
     restored_drones = r_hist_drn.rowcount
@@ -1366,6 +1379,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
             SET operational_status = 'Available',
                 battery_level_pct = 100
             WHERE operational_status = 'Available'
+              AND id NOT IN (SELECT drone_id FROM drone_observation_only)
               AND id NOT IN (
                   SELECT drone_id FROM missions
                   WHERE drone_id IS NOT NULL AND status IN ('Scheduled', 'Flying')
@@ -1380,7 +1394,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         ("DJI Matrice 100", 2),
         ("DJI FlyCart 15 Heavy", 2),
     ]
-    for demo_origin_hub in (1, 7):
+    for demo_origin_hub in (1, 4, 7):
         for model_name, min_cnt in target_demo_models:
             cur_cnt = conn.execute(
                 text("""
@@ -1400,7 +1414,8 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                             SELECT d.id FROM drones d
                             WHERE d.model = :mdl
                               AND d.operational_status = 'Available'
-                              AND (d.current_hub_id IS NULL OR d.current_hub_id NOT IN (1, 7, 11, 12))
+                              AND d.id NOT IN (SELECT drone_id FROM drone_observation_only)
+                              AND (d.current_hub_id IS NULL OR d.current_hub_id NOT IN (1, 4, 7, 11, 12))
                               AND NOT EXISTS (SELECT 1 FROM missions m WHERE m.drone_id = d.id)
                               AND NOT EXISTS (SELECT 1 FROM work_orders wo WHERE wo.drone_id = d.id AND wo.status IN ('Pending', 'In Progress'))
                             ORDER BY d.current_hub_id NULLS FIRST, d.id ASC
@@ -1515,29 +1530,69 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     stats["reconciled_history_batteries"] = reconciled_bats
     stats["rebalanced_free_batteries"] = rebalanced_free_bats
 
-    # ── 1a2. Dọn dữ liệu AutoTest rác & tài khoản test ngoài luồng ──
+    # ── 1a2. Dọn dữ liệu AutoTest / TEST rác & tài khoản test ngoài luồng ──
     r_clean_rr = conn.execute(
         text("""
             DELETE FROM replacement_requests
             WHERE LOWER(COALESCE(damaged_item_id, '')) LIKE '%test%'
+               OR LOWER(COALESCE(supplied_item_id, '')) LIKE '%test%'
                OR LOWER(COALESCE(reason, '')) LIKE '%autotest%'
+               OR LOWER(COALESCE(reason, '')) LIKE '%test%'
         """)
     )
     stats["deleted_autotest_replacements"] = r_clean_rr.rowcount
 
-    test_acc = conn.execute(
+    test_cat_ids = [
+        r[0]
+        for r in conn.execute(
+            text("SELECT id FROM part_categories WHERE name ~* '(^|\\W)(test|autotest|autotc|autops)(\\W|$)' OR name ILIKE '%[TEST]%'")
+        ).fetchall()
+    ]
+    if test_cat_ids:
+        conn.execute(text("DELETE FROM supply_transactions WHERE part_category_id = ANY(:cids)"), {"cids": test_cat_ids})
+        conn.execute(text("DELETE FROM parts_requests WHERE part_category_id = ANY(:cids)"), {"cids": test_cat_ids})
+        conn.execute(text("DELETE FROM replacement_requests WHERE part_category_id = ANY(:cids)"), {"cids": test_cat_ids})
+        conn.execute(text("DELETE FROM hub_supplies WHERE part_category_id = ANY(:cids)"), {"cids": test_cat_ids})
+        conn.execute(text("DELETE FROM part_categories WHERE id = ANY(:cids)"), {"cids": test_cat_ids})
+    stats["deleted_test_part_categories"] = len(test_cat_ids)
+
+    test_acc_ids = [
+        str(r[0])
+        for r in conn.execute(
+            text("""
+                SELECT id FROM accounts
+                WHERE email IN ('xelantruotbang@yopmail.com', 'test@test.com')
+                   OR LOWER(COALESCE(full_name, '')) ~* '\\mtest\\M'
+                   OR LOWER(COALESCE(email, '')) ~* '(^|[._@-])test([._@-]|$)'
+            """)
+        ).fetchall()
+    ]
+    if test_acc_ids:
+        conn.execute(text("DELETE FROM notifications WHERE user_id = ANY(:uids)"), {"uids": test_acc_ids})
+        conn.execute(text("DELETE FROM activity_logs WHERE user_id = ANY(:uids)"), {"uids": test_acc_ids})
+        conn.execute(text("DELETE FROM saved_addresses WHERE customer_id = ANY(:uids)"), {"uids": test_acc_ids})
+        conn.execute(text("DELETE FROM delivery_ratings WHERE customer_id = ANY(:uids)"), {"uids": test_acc_ids})
+        conn.execute(text("DELETE FROM accounts WHERE id = ANY(:uids)"), {"uids": test_acc_ids})
+    stats["deleted_test_accounts"] = len(test_acc_ids)
+
+    # Chuẩn hóa mô tả seeded nếu còn chữ 'test' thành từ chuyên môn ('inspection' / 'check')
+    conn.execute(
         text("""
-            SELECT id FROM accounts
-            WHERE email = 'xelantruotbang@yopmail.com'
-              AND NOT EXISTS (SELECT 1 FROM orders WHERE customer_id = accounts.id)
+            UPDATE work_orders
+            SET issue_description = REGEXP_REPLACE(issue_description, '\\ybench\\s+hover\\s+test\\y', 'bench hover check', 'gi'),
+                action_taken = REGEXP_REPLACE(action_taken, '\\ybench\\s+hover\\s+test\\y', 'bench hover check', 'gi')
+            WHERE COALESCE(issue_description, '') ~* '\\ytest\\y' OR COALESCE(action_taken, '') ~* '\\ytest\\y'
         """)
-    ).scalar()
-    if test_acc:
-        conn.execute(text("DELETE FROM notifications WHERE user_id = :uid"), {"uid": str(test_acc)})
-        conn.execute(text("DELETE FROM activity_logs WHERE user_id = :uid"), {"uid": str(test_acc)})
-        conn.execute(text("DELETE FROM saved_addresses WHERE customer_id = :uid"), {"uid": str(test_acc)})
-        conn.execute(text("DELETE FROM accounts WHERE id = :uid"), {"uid": str(test_acc)})
-    stats["deleted_test_account_xelantruotbang"] = 1 if test_acc else 0
+    )
+
+    # Đảm bảo Nha Be Hub (id=11) nằm trên đất liền Phú Xuân (10.6735, 106.7285)
+    conn.execute(
+        text("""
+            UPDATE hubs
+            SET latitude = 10.6735, longitude = 106.7285
+            WHERE id = 11 AND (ABS(latitude - 10.6735) > 0.0001 OR ABS(longitude - 106.7285) > 0.0001)
+        """)
+    )
 
     # ── 1b. Xóa TOÀN BỘ đơn dở dang / quá hạn từ baseline (PENDING, AWAITING_DROP_OFF, AT_HUB)
     #        kèm các mission Scheduled cũ của chúng để màn hình Operator/Tech sạch bóng Overdue ──
@@ -1607,9 +1662,16 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 7, 11, 12) else 2
+    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
+        # Khanh Hoi Hub (5): đặt pin Aurelia ở 88% (chờ sạc ~15p, vẫn đủ 80% bay kể cả trời mưa) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
+        if hid == 5 and "aurelia" in bmdl.lower():
+            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
+            for bid in bat_ids:
+                diverse_payload.append({"id": bid, "pct": 88})
+                st["near_full_80_99"] += 1
+            continue
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -1662,19 +1724,30 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
 
-    # ── 2. Seed ĐÚNG 1 đơn AT_HUB (PAID) duy nhất để gộp tại Relay Hub Nha Be (11) ──
-    # Kịch bản demo FE (Nha Be Hub giữ tọa độ gốc (10.668, 106.742) trong bảng hubs):
-    # - FE tự tạo đơn chính: Ben Thanh Hub (1) -> Binh Khanh Hub (12), 2.5 kg, chế độ EXPRESS
-    #   -> Best-Fit tự chọn Drone 5 kg (Aurelia X6 Pro, pin 444 Wh), KHÔNG bay thẳng nổi nên BẮT BUỘC qua đúng 1 Relay Hub:
-    #      Ben Thanh (1) -> Nha Be (11) -> Binh Khanh (12) (2 chặng, dư ~48% pin).
-    # - Đơn phụ duy nhất dưới đây nằm sẵn tại Relay Hub Nha Be (11) -> cùng Hub đích Binh Khanh (12), 1.5 kg,
-    #   hạn giao xa (+48h) để MỌI đơn mới FE tạo luôn nằm TRÊN CÙNG (được giao trước đơn này):
-    #   -> Tổng tải 2.5 + 1.5 = 4.0 kg <= 5.0 kg và pass kiểm tra năng lượng AI (<= 80% pin).
+    # ── 2. Seed các đơn AT_HUB (PAID) dự phòng cho kịch bản gộp đơn tại Relay Hub ──
+    # - Đơn 1 (chính cho Xuan Hoa -> Nha Be qua Tan Hung): Tan Hung (7) -> Nha Be (11), 1.5 kg NORMAL
+    # - Đơn 2 (dự phòng nếu Recommended qua Khanh Hoi): Khanh Hoi (5) -> Nha Be (11), 1.5 kg NORMAL
+    # - Đơn 3 (dự phòng cho tuyến Tan Hung -> Binh Khanh): Nha Be (11) -> Binh Khanh (12), 1.5 kg NORMAL
     fresh_specs = [
+        {
+            "orig": 1, "dest": 11, "mode": "NORMAL", "kg": 1.5, "pkg_type": "Electronics",
+            "label": "Medical Sensor Pack (Ben Thanh -> Nha Be)", "receiver": "Pham Minh D", "phone": "0909555444",
+            "created_ago_m": 2, "win_end_h": 48, "cust_idx": 0,
+        },
+        {
+            "orig": 7, "dest": 11, "mode": "NORMAL", "kg": 1.5, "pkg_type": "Electronics",
+            "label": "Spare Electronics Parcel (Tan Hung -> Nha Be)", "receiver": "Tran Thi B", "phone": "0909666555",
+            "created_ago_m": 3, "win_end_h": 48, "cust_idx": 0,
+        },
+        {
+            "orig": 5, "dest": 11, "mode": "NORMAL", "kg": 1.5, "pkg_type": "Documents",
+            "label": "Priority Document Pouch (Khanh Hoi -> Nha Be)", "receiver": "Le Van C", "phone": "0909777888",
+            "created_ago_m": 4, "win_end_h": 48, "cust_idx": 1,
+        },
         {
             "orig": 11, "dest": 12, "mode": "NORMAL", "kg": 1.5, "pkg_type": "Medical",
             "label": None, "receiver": "Nguyen Ngoc Han", "phone": "0912445566",
-            "created_ago_m": 2, "win_end_h": 48, "cust_idx": 0,
+            "created_ago_m": 5, "win_end_h": 48, "cust_idx": 0,
         },
     ]
     seeded_fresh_ids: list[str] = []
@@ -1805,6 +1878,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         text("""
             SELECT id, name, model, max_speed, current_hub_id FROM drones
             WHERE operational_status = 'Available'
+              AND id NOT IN (SELECT drone_id FROM drone_observation_only)
             ORDER BY id ASC LIMIT 5
         """)
     ).mappings().fetchall()
@@ -1837,7 +1911,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
             "days_ago": 3, "orig": 1, "dest": 10, "mode": "EXPRESS", "kg": 0.8, "pkg_type": "Electronics",
             "label": None, "refund_100": True,
             "issue": "Motor #3 ESC over-current protection triggered at 68% flight progress",
-            "diagnosis": "ESC MOSFET shorted under gust load; replaced ESC unit & Motor #3 and passed bench hover test.",
+            "diagnosis": "ESC MOSFET shorted under gust load; replaced ESC unit & Motor #3 and passed bench hover check.",
             "cust_idx": 0, "drone_idx": 0, "bat_idx": 0,
         },
         {
@@ -2073,7 +2147,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
                 "insp": json.dumps([
                     {"item": "Inspect motor & ESC telemetry logs", "passed": True},
                     {"item": "Verify airframe & propeller integrity", "passed": True},
-                    {"item": "Bench hover test passed", "passed": True},
+                    {"item": "Bench hover check passed", "passed": True},
                 ]),
                 "slogs": json.dumps([
                     {"status": "Pending", "at": (t_base_tz + dt.timedelta(hours=1, minutes=10)).isoformat(), "by": dest_tech["id"]},
@@ -2535,7 +2609,7 @@ def run_reset(
             "\n  - SEED REFUND: 3 đơn REFUNDED đủ nguồn gốc (1 sự cố 100%, 1 WEATHER_SAFETY + Open-Meteo, 1 OPERATOR_DECISION + SLA violation)."
             "\n  - SEED FAILED: 2 mission Failed đã đóng kín (Incident Closed, Alert Resolved, WorkOrder Completed, không khóa đội bay)."
             "\n  - SEED CANCEL: 6 đơn CANCELLED đa dạng 5 lý do chuẩn BE -> đủ 6 thanh trên Cancellation Statistics."
-            "\n  - FIRST FLIGHT: Tự động bật cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs` để chuyến bay demo đầu tiên xảy ra PROPELLER_DAMAGE gần Hub đích (85%, hạ cánh an toàn tại Hub đích; chuyến thứ 2 trở đi 100% SUCCESS).",
+            "\n  - FIRST FLIGHT: Tự động bật cờ `ARM_FIRST_FLIGHT_INCIDENT` trong `system_logs` để chuyến bay demo đầu tiên xảy ra MOTOR_ANOMALY gần Hub đích (85%, hạ cánh an toàn tại Hub đích; chuyến thứ 2 trở đi 100% SUCCESS).",
             flush=True,
         )
     else:
@@ -2645,6 +2719,7 @@ def run_reset(
                         total_flight_hours = 0.0,
                         last_maintenance_at = NULL,
                         current_hub_id     = COALESCE(current_hub_id, :default_hub_id)
+                    WHERE id NOT IN (SELECT drone_id FROM drone_observation_only)
                 """),
                 {"default_hub_id": default_hub_id},
             )
