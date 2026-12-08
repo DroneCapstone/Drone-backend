@@ -1585,12 +1585,12 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         """)
     )
 
-    # Đảm bảo Nha Be Hub (id=11) nằm trên đất liền Phú Xuân (10.6620, 106.7360)
+    # Đảm bảo Nha Be Hub (id=11) nằm hẳn trên đất liền Phú Xuân (10.6615, 106.7315)
     conn.execute(
         text("""
             UPDATE hubs
-            SET latitude = 10.6620, longitude = 106.7360
-            WHERE id = 11 AND (ABS(latitude - 10.6620) > 0.0001 OR ABS(longitude - 106.7360) > 0.0001)
+            SET latitude = 10.6615, longitude = 106.7315
+            WHERE id = 11 AND (ABS(latitude - 10.6615) > 0.0001 OR ABS(longitude - 106.7315) > 0.0001)
         """)
     )
 
