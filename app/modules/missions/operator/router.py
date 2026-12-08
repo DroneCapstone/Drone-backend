@@ -520,7 +520,7 @@ async def get_live_tracking(
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
-        elif inc and ("[FAILSAFE DIVERT]" in inc_desc_upper or "PROPELLER DAMAGE" in inc_desc_upper):
+        elif inc and ("FAILSAFE DIVERT" in inc_desc_upper or "MOTOR ANOMALY" in inc_desc_upper or "PROPELLER DAMAGE" in inc_desc_upper):
             failsafe_status = "DIVERTED"
             landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
             failsafe_alert = f"{inc.description}{landed_note}"
@@ -1962,11 +1962,14 @@ def _populate_route_presentation_fields(
             else:
                 display_title = "Alternate Detour Route"
         else:
-            title_map = {
-                "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
-                "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
-            }
-            display_title = title_map.get(k, s.speed_profile_label or s.routeId)
+            if k == "FAST" and d.get("_merged_fast_eco"):
+                display_title = "Express & Energy Saver Relay" if is_multi_leg else "Express & Energy Saver"
+            else:
+                title_map = {
+                    "ENG": "Energy Saver Relay" if is_multi_leg else "Energy Saver Direct",
+                    "FAST": "Express Fast Relay" if is_multi_leg else "Express Fast Direct",
+                }
+                display_title = title_map.get(k, s.speed_profile_label or s.routeId)
 
         if k == "DISPATCH" or d.get("override_cross_hub"):
             corridor_type = "CROSS_HUB_DISPATCH"
@@ -2317,7 +2320,8 @@ async def compute_mission_routes_internal(
             held_cnt = held_count_by_hub.get(h.id, 0)
             effective_ready_bats = ready_h_bats[held_cnt:] if held_cnt < len(ready_h_bats) else []
             if effective_ready_bats:
-                hub_wait_times[h.id] = 0
+                best_pct = max(int(round(float(b.charge_level_pct or 0))) for b in effective_ready_bats)
+                hub_wait_times[h.id] = 0 if best_pct >= 98 else max(8, int(math.ceil((100.0 - best_pct) * 2.0)))
                 hub_best_energy_wh[h.id] = max(
                     _compute_battery_energy_wh(b, drone_capacity_wh)[2] for b in effective_ready_bats
                 )
@@ -3011,111 +3015,56 @@ async def compute_mission_routes_internal(
                     best_cand = cand
         return best_cand
 
-    # ── 1. Tuyến 2 tính trước: Ưu tiên thời gian nhanh nhất (Adaptive Joint Speed–Relay Optimization) ──
+    # ── 1 & 2. Cố định chung tốc độ & độ cao (12.0 m/s, 50m) cho cả 3 route; bỏ khóa ép khác nhau ở ENG ──
+    FIXED_CRUISE_SPEED_MPS = 12.0
+    FIXED_CRUISE_ALTITUDE_M = 50.0
+
     r_direct_fast = _build_direct_route_data(
-        15.0, 60.0, "Express Fast", is_fast=True, baseline_eco_dur=t_eco
+        FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M, "Express Fast", is_fast=True, baseline_eco_dur=t_eco
     )
-
-    def _fast_rank_key(cand: dict) -> tuple:
-        return (
-            int(cand.get("predictedDurationMin") or 999999),
-            max(0, len(cand.get("path") or []) - 2),
-            1 if cand.get("has_bad_weather") else 0,
-            float(cand.get("distanceKm") or 999999.0),
-            float(cand.get("predictedEnergyWh") or 999999.0),
-        )
-
     fast_chosen = None
     if effective_leg1_safe_wh > 0:
-        fast_candidates: list[dict] = []
-        best_fast: Optional[dict] = None
-        for fast_spd, fast_alt in [(15.0, 60.0), (13.5, 55.0), (12.5, 50.0), (11.5, 50.0)]:
-            lower_bound_min = max(1, int(math.ceil(dist_direct * 2.2 * (10.0 / fast_spd))) + 1)
-            if best_fast is not None and not best_fast.get("has_bad_weather") and lower_bound_min > int(best_fast.get("predictedDurationMin") or 999999):
-                break
-
-            dir_cand = (
-                r_direct_fast
-                if (fast_spd == 15.0 and fast_alt == 60.0)
-                else _build_direct_route_data(fast_spd, fast_alt, "Express Fast", is_fast=True, baseline_eco_dur=t_eco)
-            )
-            if float(dir_cand["predictedEnergyWh"]) <= effective_leg1_safe_wh:
-                fast_candidates.append(dir_cand)
-                if best_fast is None or _fast_rank_key(dir_cand) < _fast_rank_key(best_fast):
-                    best_fast = dir_cand
-                if not dir_cand.get("has_bad_weather"):
-                    break
-                continue
-
-            mh_cand = await _find_feasible_multi_hop_route(
+        if float(r_direct_fast["predictedEnergyWh"]) <= effective_leg1_safe_wh:
+            fast_chosen = r_direct_fast
+        else:
+            fast_chosen = await _find_feasible_multi_hop_route(
                 mode="time",
-                speed_mps=fast_spd,
-                altitude_m=fast_alt,
+                speed_mps=FIXED_CRUISE_SPEED_MPS,
+                altitude_m=FIXED_CRUISE_ALTITUDE_M,
                 profile_name="Express Fast Relay",
                 allow_direct=False,
             )
-            if mh_cand:
-                fast_candidates.append(mh_cand)
-                if best_fast is None or _fast_rank_key(mh_cand) < _fast_rank_key(best_fast):
-                    best_fast = mh_cand
-
-        if fast_candidates:
-            fast_chosen = min(fast_candidates, key=_fast_rank_key)
-
     fast_final = fast_chosen or r_direct_fast
 
-    # ── 2. Tuyến 1: Tiết kiệm năng lượng thực sự (quét dải tốc độ để không bị FAST áp đảo; nếu trùng & không tiết kiệm hơn -> đổi hành lang khác) ──
-    r_direct_eco = _build_direct_route_data(10.0, 45.0, "Energy Saver", is_fast=False)
+    r_direct_eco = _build_direct_route_data(
+        FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M, "Energy Saver", is_fast=False
+    )
     eng_chosen = None
-    eco_direct_cands = []
-    for eco_spd, eco_alt in [(9.0, 40.0), (10.0, 45.0), (11.5, 50.0), (12.5, 50.0), (13.5, 55.0)]:
-        d_c = r_direct_eco if (eco_spd == 10.0 and eco_alt == 45.0) else _build_direct_route_data(eco_spd, eco_alt, "Energy Saver", is_fast=False)
-        if effective_leg1_safe_wh <= 0 or float(d_c["predictedEnergyWh"]) <= effective_leg1_safe_wh:
-            eco_direct_cands.append(d_c)
-
-    if eco_direct_cands:
-        eng_chosen = min(eco_direct_cands, key=lambda c: (float(c["predictedEnergyWh"]), int(c["predictedDurationMin"])))
+    if effective_leg1_safe_wh <= 0 or float(r_direct_eco["predictedEnergyWh"]) <= effective_leg1_safe_wh:
+        eng_chosen = r_direct_eco
     else:
-        eco_mh_cands: list[dict] = []
-        for eco_spd, eco_alt in [(10.0, 45.0), (11.5, 50.0), (12.5, 50.0), (9.0, 40.0)]:
-            mh_e = await _find_feasible_multi_hop_route(
-                mode="energy",
-                speed_mps=eco_spd,
-                altitude_m=eco_alt,
-                profile_name="Energy Saver Relay",
-                allow_direct=False,
-            )
-            if mh_e:
-                eco_mh_cands.append(mh_e)
-        if eco_mh_cands:
-            eng_chosen = min(
-                eco_mh_cands,
-                key=lambda c: (
-                    1 if c.get("has_bad_weather") else 0,
-                    len(c.get("path") or []),
-                    float(c.get("predictedEnergyWh") or 999999.0),
-                    int(c.get("predictedDurationMin") or 999999),
-                ),
-            )
+        eng_chosen = await _find_feasible_multi_hop_route(
+            mode="energy",
+            speed_mps=FIXED_CRUISE_SPEED_MPS,
+            altitude_m=FIXED_CRUISE_ALTITUDE_M,
+            profile_name="Energy Saver Relay",
+            allow_direct=False,
+        )
 
-    # Chống nghịch lý Pareto: nếu ENG trùng dãy Hub với FAST nhưng KHÔNG tiết kiệm Wh hơn FAST
-    # -> tìm 1 hành lang đi qua Hub khác để Operator có lựa chọn thực sự khác biệt thay vì 1 thẻ vừa chậm vừa tốn pin hơn.
+    # Nếu ENG và FAST trùng dãy Hub (và ENG không tiết kiệm Wh hơn FAST) -> gộp thành 1 thẻ "Express & Energy Saver [Relay]"
     if eng_chosen and fast_final and (eng_chosen.get("path") == fast_final.get("path")):
         eng_e = float(eng_chosen.get("predictedEnergyWh") or 0.0)
         fast_e = float(fast_final.get("predictedEnergyWh") or 0.0)
         eng_t = int(eng_chosen.get("predictedDurationMin") or 0)
         fast_t = int(fast_final.get("predictedDurationMin") or 0)
         if eng_e >= fast_e and eng_t >= fast_t:
-            alt_eng = await _find_distinct_corridor_route(
-                used_paths=[fast_final.get("path") or []],
-                speed_mps=10.0,
-                altitude_m=45.0,
-                profile_name="Energy Saver Alternate Relay",
+            fast_final["_merged_fast_eco"] = True
+            fast_final["speed_profile_label"] = (
+                "Express & Energy Saver Relay"
+                if len(fast_final.get("path") or []) >= 3
+                else "Express & Energy Saver"
             )
-            if alt_eng:
-                eng_chosen = alt_eng
-            else:
-                eng_chosen = None  # Không có hành lang khác & bị FAST áp đảo hoàn toàn -> loại bỏ thẻ nghịch lý
+            eng_chosen = None
 
     if eng_chosen is not None:
         raw_routes.append({"key": "ENG", "type": "energy", "data": eng_chosen})
@@ -3143,10 +3092,7 @@ async def compute_mission_routes_internal(
                 if evaluate_weather_safety(w45_raw, altitude_m=45.0).get("is_bad_weather"):
                     primary_bad_edges_45m.add((h_from.id, h_to.id))
 
-    if primary_bad_edges_45m or eng_data_chosen.get("has_bad_weather") or fast_data_chosen.get("has_bad_weather"):
-        detour_spd, detour_alt = 8.0, 40.0
-    else:
-        detour_spd, detour_alt = 10.0, 45.0
+    detour_spd, detour_alt = FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M
 
     for mid_h, d1, d2 in detour_geo_candidates:
         cand_path = [origin_hub.id, mid_h.id, dest_hub.id]
@@ -3517,7 +3463,8 @@ async def compute_mission_routes_internal(
                 d["route_string"] = f"[Dispatch from {home_code}] -> {origin_code} (Pickup) -> {body} (Energy Saver • {spd_kmh} km/h • Altitude {alt_m}m)"
             elif entry["key"] == "FAST":
                 body = f"{mid_str} -> {dest_code} (Delivery)" if mid_str else f"{dest_code} (Delivery)"
-                d["route_string"] = f"[Dispatch from {home_code}] -> {origin_code} (Pickup) -> {body} (Express Fast • {spd_kmh} km/h • Altitude {alt_m}m)"
+                fast_label = "Express & Energy Saver" if d.get("_merged_fast_eco") else "Express Fast"
+                d["route_string"] = f"[Dispatch from {home_code}] -> {origin_code} (Pickup) -> {body} ({fast_label} • {spd_kmh} km/h • Altitude {alt_m}m)"
             elif entry["key"] == "DETOUR":
                 if mid_str:
                     d["route_string"] = f"[Dispatch from {home_code}] -> {origin_code} (Pickup) -> {mid_str} -> {dest_code} (Delivery) (Alternate Corridor • {spd_kmh} km/h • Altitude {alt_m}m)"
