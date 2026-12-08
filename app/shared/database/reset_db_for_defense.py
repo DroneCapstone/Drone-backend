@@ -774,11 +774,11 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
     for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 88% (chờ sạc ~15p, vẫn đủ 80% bay kể cả trời mưa) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
+        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
         if hid == 5 and "aurelia" in bmdl.lower():
             st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
             for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 88})
+                diverse_payload.append({"id": bid, "pct": 95})
                 st["near_full_80_99"] += 1
             continue
         # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
@@ -1585,12 +1585,12 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         """)
     )
 
-    # Đảm bảo Nha Be Hub (id=11) nằm trên đất liền Phú Xuân (10.6735, 106.7285)
+    # Đảm bảo Nha Be Hub (id=11) nằm trên đất liền Phú Xuân (10.6620, 106.7360)
     conn.execute(
         text("""
             UPDATE hubs
-            SET latitude = 10.6735, longitude = 106.7285
-            WHERE id = 11 AND (ABS(latitude - 10.6735) > 0.0001 OR ABS(longitude - 106.7285) > 0.0001)
+            SET latitude = 10.6620, longitude = 106.7360
+            WHERE id = 11 AND (ABS(latitude - 10.6620) > 0.0001 OR ABS(longitude - 106.7360) > 0.0001)
         """)
     )
 
@@ -1663,11 +1663,11 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
     for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 88% (chờ sạc ~15p, vẫn đủ 80% bay kể cả trời mưa) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
+        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
         if hid == 5 and "aurelia" in bmdl.lower():
             st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
             for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 88})
+                diverse_payload.append({"id": bid, "pct": 95})
                 st["near_full_80_99"] += 1
             continue
         # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác

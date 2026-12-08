@@ -2321,7 +2321,7 @@ async def compute_mission_routes_internal(
             effective_ready_bats = ready_h_bats[held_cnt:] if held_cnt < len(ready_h_bats) else []
             if effective_ready_bats:
                 best_pct = max(int(round(float(b.charge_level_pct or 0))) for b in effective_ready_bats)
-                hub_wait_times[h.id] = 0 if best_pct >= 90 else max(5, int(math.ceil((100.0 - best_pct) * 1.25)))
+                hub_wait_times[h.id] = 0 if best_pct >= 98 else max(8, int(math.ceil((100.0 - best_pct) * 2.0)))
                 hub_best_energy_wh[h.id] = max(
                     _compute_battery_energy_wh(b, drone_capacity_wh)[2] for b in effective_ready_bats
                 )
