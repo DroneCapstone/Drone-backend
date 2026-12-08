@@ -2449,6 +2449,22 @@ async def get_global_battery_history(
         for t in (await db.execute(select(UserModel).where(UserModel.id.in_(list(tech_ids_set))))).scalars():
             tech_map[str(t.id)] = t.full_name
 
+    # ── Lấy actual_start_battery_pct từ telemetry_logs ───────────────────────
+    from app.modules.missions.models import TelemetryLog
+    tel_start_map: dict[str, int] = {}
+    if mission_ids:
+        tel_start_res = await db.execute(
+            select(TelemetryLog.mission_id, TelemetryLog.battery_pct)
+            .distinct(TelemetryLog.mission_id)
+            .where(
+                TelemetryLog.mission_id.in_(mission_ids),
+                TelemetryLog.battery_pct.isnot(None),
+            )
+            .order_by(TelemetryLog.mission_id, TelemetryLog.timestamp.asc())
+        )
+        for row in tel_start_res.all():
+            tel_start_map[row[0]] = int(round(row[1]))
+
     history = []
     for mission in missions:
         legs = legs_by_mission.get(str(mission.id), [])
