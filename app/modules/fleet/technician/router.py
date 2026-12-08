@@ -1456,6 +1456,8 @@ async def update_drone_status(
     drone = await db.get(Drone, drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
+    from app.modules.iot_telemetry.protection import ensure_drone_not_observation_only
+    await ensure_drone_not_observation_only(db, drone.id)
     
     # Nếu cố gắng update status từ MAINTENANCE thành AVAILABLE → kiểm tra có alert pending không
     if drone.status == DroneStatus.MAINTENANCE and body.status == DroneStatus.AVAILABLE:

@@ -30,6 +30,7 @@ import app.modules.fleet.models  # noqa: F401
 import app.modules.missions.models  # noqa: F401 — includes DeliveryRating
 import app.modules.system.models  # noqa: F401
 import app.modules.supplies.models   # noqa: F401
+import app.modules.iot_telemetry.models  # noqa: F401 — telemetry thật từ Pi trên drone
 
 # Import routers từ các module
 from app.modules.auth.router import router as auth_router
@@ -48,6 +49,7 @@ from app.modules.orders.customer.addresses import router as addresses_router
 from app.modules.payments.router import router as payments_router
 from app.modules.chatbot.rag.router import router as rag_router
 from app.modules.reports.router import router as reports_router
+from app.modules.iot_telemetry.router import router as iot_telemetry_router
 from app.shared.image_storage import (
     router as uploads_router,
     set_request_base_url,
@@ -218,6 +220,10 @@ async def lifespan(app: FastAPI):
             from sqlalchemy import text as _sql_text
             await conn.execute(_sql_text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS image_urls JSON"))
             await conn.execute(_sql_text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS payload JSON"))
+        # Drone chỉ-quan-sát (IoT): trigger DB chặn dispatch/bảo trì/đổi trạng thái (idempotent)
+        async with async_engine.begin() as conn:
+            from app.modules.iot_telemetry.protection import install_observation_only_guards
+            await install_observation_only_guards(conn)
     except Exception as e:
         print(f"[STARTUP DB WARNING] Không thể chạy create_all lúc khởi động (bỏ qua để giữ Server online): {e}")
         
@@ -370,6 +376,7 @@ app.include_router(payments_router, prefix=settings.API_V1_STR)
 app.include_router(rag_router, prefix=settings.API_V1_STR)
 app.include_router(reports_router, prefix=settings.API_V1_STR)
 app.include_router(uploads_router, prefix=settings.API_V1_STR)
+app.include_router(iot_telemetry_router, prefix=settings.API_V1_STR)
 if os.getenv("ENABLE_DEV_DB_ROUTER", "").lower() == "true":
     app.include_router(db_router)
 

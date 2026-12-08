@@ -10,6 +10,7 @@ import time
 
 from app.database.db import get_async_db
 from app.shared.dependencies import RoleChecker, CurrentUser
+from app.modules.iot_telemetry.protection import ensure_drone_not_observation_only
 from app.shared.roles import UserRole
 from app.modules.fleet.models import (
     Drone,
@@ -501,6 +502,7 @@ async def update_drone_admin_state(
     drone = await db.get(Drone, str(drone_id))
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
+    await ensure_drone_not_observation_only(db, drone.id)
 
     target = body.admin_state.strip().upper()
     if target == "INACTIVE":
@@ -547,6 +549,7 @@ async def update_drone_battery_level(
     drone = await db.get(Drone, str(drone_id))
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
+    await ensure_drone_not_observation_only(db, drone.id)
     if drone.status == DroneStatus.IN_FLIGHT:
         raise HTTPException(status_code=400, detail="Cannot change battery level while the drone is in flight.")
 
@@ -1451,6 +1454,7 @@ async def update_drone(
     drone = await db.get(Drone, drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
+    await ensure_drone_not_observation_only(db, drone.id)
 
     if body.serial_number is not None:
         new_sn = body.serial_number.strip()
@@ -1488,6 +1492,7 @@ async def delete_drone(
     drone = await db.get(Drone, str(drone_id))
     if not drone:
         raise HTTPException(status_code=404, detail="Drone not found")
+    await ensure_drone_not_observation_only(db, drone.id)
     await db.delete(drone)
     await db.commit()
     from app.modules.missions.bundle_service import invalidate_route_analysis_cache
