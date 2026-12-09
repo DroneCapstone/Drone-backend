@@ -827,11 +827,30 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
     # 2. Bổ sung hub_supplies dưới ngưỡng tối thiểu lên mức khỏe
+    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức đúng 1 cái (min=1) cho kịch bản demo thay thế -> kích hoạt low-stock
+    conn.execute(
+        text("""
+            INSERT INTO hub_supplies (hub_id, part_category_id, quantity, min_stock_threshold, updated_at)
+            SELECT 11, pc.id, 1, 1, NOW()
+            FROM part_categories pc
+            WHERE NOT EXISTS (
+                SELECT 1 FROM hub_supplies hs WHERE hs.hub_id = 11 AND hs.part_category_id = pc.id
+            )
+        """)
+    )
+    conn.execute(
+        text("""
+            UPDATE hub_supplies
+            SET quantity = 1, min_stock_threshold = 1, updated_at = NOW()
+            WHERE hub_id = 11
+        """)
+    )
+
     r_sup = conn.execute(
         text("""
             UPDATE hub_supplies
             SET quantity = GREATEST(quantity, min_stock_threshold + 10, 20), updated_at = NOW()
-            WHERE quantity < min_stock_threshold
+            WHERE hub_id != 11 AND quantity < min_stock_threshold
         """)
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
@@ -1734,11 +1753,30 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     stats["seeded_diverse_charging_batteries"] = len(diverse_payload)
     stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
+    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức đúng 1 cái (min=1) cho kịch bản demo thay thế -> kích hoạt low-stock
+    conn.execute(
+        text("""
+            INSERT INTO hub_supplies (hub_id, part_category_id, quantity, min_stock_threshold, updated_at)
+            SELECT 11, pc.id, 1, 1, NOW()
+            FROM part_categories pc
+            WHERE NOT EXISTS (
+                SELECT 1 FROM hub_supplies hs WHERE hs.hub_id = 11 AND hs.part_category_id = pc.id
+            )
+        """)
+    )
+    conn.execute(
+        text("""
+            UPDATE hub_supplies
+            SET quantity = 1, min_stock_threshold = 1, updated_at = NOW()
+            WHERE hub_id = 11
+        """)
+    )
+
     r_sup = conn.execute(
         text("""
             UPDATE hub_supplies
             SET quantity = GREATEST(quantity, min_stock_threshold + 10, 20), updated_at = NOW()
-            WHERE quantity < min_stock_threshold
+            WHERE hub_id != 11 AND quantity < min_stock_threshold
         """)
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
