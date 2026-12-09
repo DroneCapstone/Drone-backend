@@ -513,11 +513,10 @@ REFUND_TYPE_LABELS_EN = {
 }
 
 
-def normalize_refund_type(refund_type: Optional[str], is_full: bool) -> str:
+def _get_refund_label(refund_type: Optional[str]) -> str:
+    """Lấy label hiển thị từ refund_type do FE truyền. Không tự suy ra."""
     rt = (refund_type or "").upper()
-    if rt in REFUND_TYPE_LABELS_EN:
-        return rt
-    return "FULL" if is_full else "PARTIAL"
+    return REFUND_TYPE_LABELS_EN.get(rt, "Refund")
 
 async def execute_order_refund(
     db: AsyncSession,
@@ -550,8 +549,7 @@ async def execute_order_refund(
     order.refund_status = "PENDING"  # waiting for PayOS confirmation
     order.updated_at = now
 
-    kind = normalize_refund_type(refund_type, is_full)
-    kind_label = REFUND_TYPE_LABELS_EN[kind]
+    kind_label = _get_refund_label(refund_type)
 
     try:
         from app.modules.system.models import Notification as _Notif, NotificationType as _NT
@@ -565,11 +563,10 @@ async def execute_order_refund(
                     message=(
                         f"{kind_label} of {amt} for order #{order.id} was issued. Reason: {reason}. "
                         f"Funds usually arrive in 1-3 days."
-                        + (" You can now place a new order with another Hub." if kind == "HUB_CHANGE" else "")
                     ),
                     notifications_type=_NT.PAYMENT,
                     reference_id=f"REFUND_CUSTOMER_{order.id}",
-                    payload=make_payload(f"REFUND_{kind}", order_id=order.id, note=f"{amt} - {reason}"),
+                    payload=make_payload(f"REFUND", order_id=order.id, note=f"{amt} - {reason}"),
                     created_at=now,
                 ))
             for _oid in await get_operator_ids(db):
@@ -626,7 +623,7 @@ async def send_refund_confirmation_email(
         origin_hub=hub_info(origin_hub),
         destination_hub=hub_info(dest_hub),
         frontend_url=settings.FRONTEND_URL,
-        refund_type=normalize_refund_type(refund_type, refund_amount >= (order.delivery_fee or 0)),
+        refund_type=refund_type,  # FE truyền gì thì giữ nguyên
         original_amount=order.delivery_fee,
     )
 
