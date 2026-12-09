@@ -773,16 +773,9 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
-        if hid == 5 and "aurelia" in bmdl.lower():
-            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
-            for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 95})
-                st["near_full_80_99"] += 1
-            continue
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
+    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 5, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 5, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -1700,16 +1693,9 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
-        if hid == 5 and "aurelia" in bmdl.lower():
-            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
-            for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 95})
-                st["near_full_80_99"] += 1
-            continue
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
+    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 5, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 5, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:

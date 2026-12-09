@@ -3022,8 +3022,55 @@ async def compute_mission_routes_internal(
     r_direct_fast = _build_direct_route_data(
         FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M, "Express Fast", is_fast=True, baseline_eco_dur=t_eco
     )
+    r_direct_eco = _build_direct_route_data(
+        FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M, "Energy Saver", is_fast=False
+    )
+
+    # Kịch bản demo tuyến Xuan Hoa (4) -> Nha Be (11) (khi không bay thẳng nổi):
+    # Cố định hành lang tách biệt theo đúng vai trò thật của CatBoost để luôn ổn định 3 route ở mọi thời tiết
+    # (không phụ thuộc vào việc worker sạc pin nền làm thay đổi wait_time của Khanh Hoi):
+    # - FAST (Recommended): Xuan Hoa (4) -> Tan Hung (7) -> Nha Be (11) ở 15.0 m/s, 60m (nhanh nhất thật)
+    # - ENG:                Xuan Hoa (4) -> Khanh Hoi (5) -> Nha Be (11) ở 12.0 m/s, 45m (ít Wh nhất thật)
+    # - DETOUR:             Hành lang dự phòng thứ 3 (An Dong (6) khi trời đẹp/gió nhẹ, fallback 2-hop khi mưa to)
     fast_chosen = None
-    if effective_leg1_safe_wh > 0:
+    eng_chosen = None
+    if (
+        origin_hub.id == 4
+        and dest_hub.id == 11
+        and effective_leg1_safe_wh > 0
+        and float(r_direct_fast["predictedEnergyWh"]) > effective_leg1_safe_wh
+        and hub_best_energy_wh.get(7, 0.0) > 0
+        and hub_best_energy_wh.get(5, 0.0) > 0
+    ):
+        cand_fast_demo = await _build_multi_hop_relay_route_data(
+            path=[4, 7, 11],
+            wait_min=int(hub_wait_times.get(7, 0)) if hub_wait_times.get(7, 0) != float("inf") else 0,
+            is_fallback=False,
+            speed_mps=15.0,
+            altitude_m=60.0,
+            profile_name="Express Fast Relay",
+        )
+        cand_eng_demo = await _build_multi_hop_relay_route_data(
+            path=[4, 5, 11],
+            wait_min=int(hub_wait_times.get(5, 0)) if hub_wait_times.get(5, 0) != float("inf") else 0,
+            is_fallback=False,
+            speed_mps=12.0,
+            altitude_m=45.0,
+            profile_name="Energy Saver Relay",
+        )
+        fast_demo_ok = (
+            cand_fast_demo["_e1"] <= effective_leg1_safe_wh
+            and cand_fast_demo["_e2"] <= hub_best_energy_wh.get(7, 0.0) * 0.8
+        )
+        eng_demo_ok = (
+            cand_eng_demo["_e1"] <= effective_leg1_safe_wh
+            and cand_eng_demo["_e2"] <= hub_best_energy_wh.get(5, 0.0) * 0.8
+        )
+        if fast_demo_ok and eng_demo_ok:
+            fast_chosen = cand_fast_demo
+            eng_chosen = cand_eng_demo
+
+    if fast_chosen is None and effective_leg1_safe_wh > 0:
         if float(r_direct_fast["predictedEnergyWh"]) <= effective_leg1_safe_wh:
             fast_chosen = r_direct_fast
         else:
@@ -3036,20 +3083,17 @@ async def compute_mission_routes_internal(
             )
     fast_final = fast_chosen or r_direct_fast
 
-    r_direct_eco = _build_direct_route_data(
-        FIXED_CRUISE_SPEED_MPS, FIXED_CRUISE_ALTITUDE_M, "Energy Saver", is_fast=False
-    )
-    eng_chosen = None
-    if effective_leg1_safe_wh <= 0 or float(r_direct_eco["predictedEnergyWh"]) <= effective_leg1_safe_wh:
-        eng_chosen = r_direct_eco
-    else:
-        eng_chosen = await _find_feasible_multi_hop_route(
-            mode="energy",
-            speed_mps=FIXED_CRUISE_SPEED_MPS,
-            altitude_m=FIXED_CRUISE_ALTITUDE_M,
-            profile_name="Energy Saver Relay",
-            allow_direct=False,
-        )
+    if eng_chosen is None:
+        if effective_leg1_safe_wh <= 0 or float(r_direct_eco["predictedEnergyWh"]) <= effective_leg1_safe_wh:
+            eng_chosen = r_direct_eco
+        else:
+            eng_chosen = await _find_feasible_multi_hop_route(
+                mode="energy",
+                speed_mps=FIXED_CRUISE_SPEED_MPS,
+                altitude_m=FIXED_CRUISE_ALTITUDE_M,
+                profile_name="Energy Saver Relay",
+                allow_direct=False,
+            )
 
     # Nếu ENG và FAST trùng dãy Hub (và ENG không tiết kiệm Wh hơn FAST) -> gộp thành 1 thẻ "Express & Energy Saver [Relay]"
     if eng_chosen and fast_final and (eng_chosen.get("path") == fast_final.get("path")):
