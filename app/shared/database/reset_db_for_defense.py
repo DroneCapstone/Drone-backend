@@ -1118,6 +1118,21 @@ def _restore_golden_baseline(conn) -> dict[str, Any]:
 
     raw_cur = conn.connection.cursor()
 
+    # Bảo vệ FK: ánh xạ các account_id đã bị xóa (vd test@test.com) sang 1 tài khoản Customer hợp lệ
+    valid_account_ids = {
+        str(r[0]) for r in conn.execute(text("SELECT id FROM accounts")).fetchall()
+    }
+    fallback_cust_row = conn.execute(
+        text("""
+            SELECT id, email FROM accounts
+            WHERE role_id = 'CUSTOMER' AND is_active = true
+            ORDER BY id ASC LIMIT 1
+        """)
+    ).mappings().first()
+    fallback_cust_id = str(fallback_cust_row["id"]) if fallback_cust_row else (next(iter(valid_account_ids), None))
+    fallback_cust_email = str(fallback_cust_row["email"]) if fallback_cust_row else "customer@droneoptai.com"
+    _account_fk_cols = {"customer_id", "user_id", "operator_id", "technician_id", "reporter_id", "origin_received_by", "destination_received_by", "arrival_confirmed_by"}
+
     def _table_rows_filtered(tbl_name: str, override_null_cols: set[str] | None = None) -> tuple[list[str], list[tuple[Any, ...]]]:
         tinfo = tables_data.get(tbl_name) or {}
         src_cols: list[str] = tinfo.get("columns") or []
@@ -1131,6 +1146,10 @@ def _restore_golden_baseline(conn) -> dict[str, Any]:
             vals = []
             for idx, col in zip(keep_indices, out_cols):
                 v = None if col in null_set else _adapt_pg_value(row[idx])
+                if v is not None and col in _account_fk_cols and str(v) not in valid_account_ids:
+                    v = fallback_cust_id if col in ("customer_id", "user_id") else None
+                elif isinstance(v, str) and v.lower() == "test@test.com":
+                    v = fallback_cust_email
                 vals.append(v)
             out_rows.append(tuple(vals))
         return out_cols, out_rows
