@@ -844,6 +844,11 @@ async def _trigger_incident(
                 db.add(new_inc)
                 await db.flush()
                 inc_id = new_inc.id
+            elif (is_motor_anomaly or is_propeller) and "[SIGNAL LOSS]" in (existing_inc.description or ""):
+                # Đảm bảo kịch bản MOTOR_ANOMALY gần Hub đích không bao giờ bị nuốt bởi cảnh báo SIGNAL LOSS cũ
+                existing_inc.description = inc_desc
+                existing_inc.reported_at = now_tz
+                await db.flush()
 
             # Tạo MaintenanceAlert & ActivityLog để Technician tiếp nhận & kiểm tra xác định nguyên nhân gốc
             if (is_motor_anomaly or is_propeller) and mission.drone_id:

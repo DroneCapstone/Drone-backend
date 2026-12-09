@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from app.core.timezone import get_vn_naive_datetime, get_vn_datetime
 from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.modules.missions.models import Mission, MissionStatus, HandlingStatus, TelemetryLog, Incident, IncidentStatus, IncidentSeverity
+from app.modules.missions.models import Mission, MissionStatus, MissionLeg, MissionLegStatus, HandlingStatus, TelemetryLog, Incident, IncidentStatus, IncidentSeverity
 from app.modules.system.models import Notification, NotificationType
 from app.modules.auth.models import User, ROLE_NAME_TO_ID
 from app.shared.roles import UserRole
@@ -127,8 +127,26 @@ async def run_telemetry_signal_loss_watcher(db: AsyncSession):
     if not flying_missions:
         return
 
-    # Batch-fetch log telemetry mới nhất cho tất cả flying_missions trong 1 câu SQL (diệt N+1)
+    # Batch-fetch chặng đang bay (IN_PROGRESS) để tránh báo giả SIGNAL LOSS ngay khi vừa Dispatch chặng mới từ Relay Hub
     flying_mids = [m.id for m in flying_missions]
+    leg_grace_cutoff = now - timedelta(seconds=35)
+    active_legs_res = await db.execute(
+        select(MissionLeg.mission_id, MissionLeg.started_at)
+        .where(
+            and_(
+                MissionLeg.mission_id.in_(flying_mids),
+                MissionLeg.status == MissionLegStatus.IN_PROGRESS,
+            )
+        )
+    )
+    active_leg_started_by_mid: dict = {}
+    for mid, started_at in active_legs_res.all():
+        if started_at is not None:
+            prev = active_leg_started_by_mid.get(mid)
+            if prev is None or started_at > prev:
+                active_leg_started_by_mid[mid] = started_at
+
+    # Batch-fetch log telemetry mới nhất cho tất cả flying_missions trong 1 câu SQL (diệt N+1)
     latest_logs_res = await db.execute(
         select(TelemetryLog)
         .distinct(TelemetryLog.mission_id)
@@ -137,11 +155,20 @@ async def run_telemetry_signal_loss_watcher(db: AsyncSession):
     )
     latest_log_by_mid = {lg.mission_id: lg for lg in latest_logs_res.scalars().all()}
 
-    stale_missions = [
-        (m, latest_log_by_mid[m.id])
-        for m in flying_missions
-        if m.id in latest_log_by_mid and latest_log_by_mid[m.id].timestamp < threshold_time
-    ]
+    stale_missions = []
+    for m in flying_missions:
+        if m.id not in latest_log_by_mid:
+            continue
+        leg_started = active_leg_started_by_mid.get(m.id) or m.departed_at or m.start_time
+        # Grace period 35s sau khi vừa cất cánh chặng mới (đặc biệt chặng 2 từ Relay Hub):
+        # simulator cần vài giây khởi tạo trước khi ghi điểm TelemetryLog đầu tiên của chặng mới,
+        # tránh đọc nhầm log cũ của chặng trước rồi báo giả [SIGNAL LOSS] ngay tại Relay Hub.
+        if leg_started is not None:
+            leg_started_naive = leg_started.replace(tzinfo=None) if getattr(leg_started, "tzinfo", None) else leg_started
+            if leg_started_naive > leg_grace_cutoff:
+                continue
+        if latest_log_by_mid[m.id].timestamp < threshold_time:
+            stale_missions.append((m, latest_log_by_mid[m.id]))
     if not stale_missions:
         return
 
