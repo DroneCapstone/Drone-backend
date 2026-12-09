@@ -773,16 +773,9 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
-        if hid == 5 and "aurelia" in bmdl.lower():
-            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
-            for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 95})
-                st["near_full_80_99"] += 1
-            continue
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
+    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 5, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 5, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -827,11 +820,30 @@ def _run_polish_cleanup(conn, now_vn: dt.datetime) -> dict[str, int]:
     stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
     # 2. Bổ sung hub_supplies dưới ngưỡng tối thiểu lên mức khỏe
+    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức đúng 1 cái (min=1) cho kịch bản demo thay thế -> kích hoạt low-stock
+    conn.execute(
+        text("""
+            INSERT INTO hub_supplies (hub_id, part_category_id, quantity, min_stock_threshold, updated_at)
+            SELECT 11, pc.id, 1, 1, NOW()
+            FROM part_categories pc
+            WHERE NOT EXISTS (
+                SELECT 1 FROM hub_supplies hs WHERE hs.hub_id = 11 AND hs.part_category_id = pc.id
+            )
+        """)
+    )
+    conn.execute(
+        text("""
+            UPDATE hub_supplies
+            SET quantity = 1, min_stock_threshold = 1, updated_at = NOW()
+            WHERE hub_id = 11
+        """)
+    )
+
     r_sup = conn.execute(
         text("""
             UPDATE hub_supplies
             SET quantity = GREATEST(quantity, min_stock_threshold + 10, 20), updated_at = NOW()
-            WHERE quantity < min_stock_threshold
+            WHERE hub_id != 11 AND quantity < min_stock_threshold
         """)
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
@@ -1118,6 +1130,21 @@ def _restore_golden_baseline(conn) -> dict[str, Any]:
 
     raw_cur = conn.connection.cursor()
 
+    # Bảo vệ FK: ánh xạ các account_id đã bị xóa (vd test@test.com) sang 1 tài khoản Customer hợp lệ
+    valid_account_ids = {
+        str(r[0]) for r in conn.execute(text("SELECT id FROM accounts")).fetchall()
+    }
+    fallback_cust_row = conn.execute(
+        text("""
+            SELECT id, email FROM accounts
+            WHERE role_id = 'CUSTOMER' AND is_active = true
+            ORDER BY id ASC LIMIT 1
+        """)
+    ).mappings().first()
+    fallback_cust_id = str(fallback_cust_row["id"]) if fallback_cust_row else (next(iter(valid_account_ids), None))
+    fallback_cust_email = str(fallback_cust_row["email"]) if fallback_cust_row else "customer@droneoptai.com"
+    _account_fk_cols = {"customer_id", "user_id", "operator_id", "technician_id", "reporter_id", "origin_received_by", "destination_received_by", "arrival_confirmed_by"}
+
     def _table_rows_filtered(tbl_name: str, override_null_cols: set[str] | None = None) -> tuple[list[str], list[tuple[Any, ...]]]:
         tinfo = tables_data.get(tbl_name) or {}
         src_cols: list[str] = tinfo.get("columns") or []
@@ -1131,6 +1158,10 @@ def _restore_golden_baseline(conn) -> dict[str, Any]:
             vals = []
             for idx, col in zip(keep_indices, out_cols):
                 v = None if col in null_set else _adapt_pg_value(row[idx])
+                if v is not None and col in _account_fk_cols and str(v) not in valid_account_ids:
+                    v = fallback_cust_id if col in ("customer_id", "user_id") else None
+                elif isinstance(v, str) and v.lower() == "test@test.com":
+                    v = fallback_cust_email
                 vals.append(v)
             out_rows.append(tuple(vals))
         return out_cols, out_rows
@@ -1662,16 +1693,9 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     diverse_payload: list[dict[str, Any]] = []
     hub_bat_state_summary: dict[int, dict[str, int]] = {}
 
-    for (hid, bmdl), bat_ids in bats_by_hub_model.items():
-        # Khanh Hoi Hub (5): đặt pin Aurelia ở 95% (chờ sạc top-off ~10p, vẫn đủ 80% bay) để kịch bản Xuan Hoa -> Nha Be tự nhiên tách ENG (Khanh Hoi) vs FAST (Tan Hung)
-        if hid == 5 and "aurelia" in bmdl.lower():
-            st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
-            for bid in bat_ids:
-                diverse_payload.append({"id": bid, "pct": 95})
-                st["near_full_80_99"] += 1
-            continue
-        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 7, 11, 12) và 2 pin tại các Hub khác
-        protected_ready_quota = 3 if hid in (1, 4, 7, 11, 12) else 2
+    for (hid, _bmdl), bat_ids in bats_by_hub_model.items():
+        # Bảo toàn tối thiểu 3 pin 100% Ready cho mỗi model tại Hub demo (1, 4, 5, 7, 11, 12) và 2 pin tại các Hub khác
+        protected_ready_quota = 3 if hid in (1, 4, 5, 7, 11, 12) else 2
         st = hub_bat_state_summary.setdefault(hid, {"ready_100": 0, "low_lt35": 0, "charging_35_79": 0, "near_full_80_99": 0})
         for idx, bid in enumerate(bat_ids):
             if idx < protected_ready_quota:
@@ -1715,11 +1739,30 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     stats["seeded_diverse_charging_batteries"] = len(diverse_payload)
     stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
+    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức đúng 1 cái (min=1) cho kịch bản demo thay thế -> kích hoạt low-stock
+    conn.execute(
+        text("""
+            INSERT INTO hub_supplies (hub_id, part_category_id, quantity, min_stock_threshold, updated_at)
+            SELECT 11, pc.id, 1, 1, NOW()
+            FROM part_categories pc
+            WHERE NOT EXISTS (
+                SELECT 1 FROM hub_supplies hs WHERE hs.hub_id = 11 AND hs.part_category_id = pc.id
+            )
+        """)
+    )
+    conn.execute(
+        text("""
+            UPDATE hub_supplies
+            SET quantity = 1, min_stock_threshold = 1, updated_at = NOW()
+            WHERE hub_id = 11
+        """)
+    )
+
     r_sup = conn.execute(
         text("""
             UPDATE hub_supplies
             SET quantity = GREATEST(quantity, min_stock_threshold + 10, 20), updated_at = NOW()
-            WHERE quantity < min_stock_threshold
+            WHERE hub_id != 11 AND quantity < min_stock_threshold
         """)
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
