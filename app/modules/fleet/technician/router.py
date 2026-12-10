@@ -287,6 +287,19 @@ async def get_incoming_drones(
                                 next_leg_info["battery_percent"] = bat.charge_level_pct
                         break
 
+            effective_handling_val = handling_val if m_handling else None
+            # Tại Relay Hub (có chặng kế tiếp next_leg): drone_simulator đặt DB handling_status=AT_HUB
+            # ngay khi hạ cánh để mở khóa API confirm-relay-arrival, nhưng chặng đến vẫn đang IN_PROGRESS.
+            # Trả về "Incoming" cho FE cho tới khi Technician bấm Confirm Relay Arrival (current_leg == COMPLETED)
+            # để UI luôn đi đúng 3 bước bắt buộc: Confirm arrival -> Swap battery (Ready) -> Dispatch.
+            if (
+                effective_handling_val == HandlingStatus.AT_HUB.value
+                and current_leg_info is not None
+                and current_leg_info.get("status") == MissionLegStatus.IN_PROGRESS.value
+                and next_leg_info is not None
+            ):
+                effective_handling_val = HandlingStatus.INCOMING.value
+
             bundle_info = extract_mission_bundle_info(
                 _SNS(order_id=order_id, checkpoints_json=checkpoints_json)
             )
@@ -309,7 +322,7 @@ async def get_incoming_drones(
                 "battery_id": battery_id,
                 "battery_code": battery_code,
                 "battery_percent": battery_percent,
-                "handling_status": handling_val if m_handling else None,
+                "handling_status": effective_handling_val,
                 "arrival_confirmed_at": arrival_confirmed_at.isoformat() if arrival_confirmed_at else None,
                 "current_leg": current_leg_info,
                 "next_leg": next_leg_info,
