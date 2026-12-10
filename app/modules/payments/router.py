@@ -64,6 +64,10 @@ class PaymentStatusResponse(BaseModel):
     paid_at: Optional[datetime] = None
     payment_transaction_id: Optional[str] = None
     amount: Optional[float] = None
+    # Refund eligibility
+    can_refund: bool = False
+    refundable_amount: float = 0.0
+    refund_unavailable_reason: Optional[str] = None
 
 
 class RefundRequest(BaseModel):
@@ -79,6 +83,42 @@ class RefundResponse(BaseModel):
     refund_amount: float
     refund_reason: str
     refund_at: datetime
+
+
+# ── Shared refund eligibility helper ─────────────────────────────────────────
+
+def _compute_refund_eligibility(order: Order) -> dict:
+    """
+    Tính toán khả năng hoàn tiền của một đơn hàng.
+    Trả về: can_refund, refundable_amount, refund_unavailable_reason
+    """
+    fee = float(order.delivery_fee or 0)
+    already_refunded = float(order.refund_amount or 0)
+    refundable = round(max(0.0, fee - already_refunded), 2)
+
+    if order.payment_status != PaymentStatus.PAID:
+        return {
+            "can_refund": False,
+            "refundable_amount": 0.0,
+            "refund_unavailable_reason": f"Order payment status is '{order.payment_status.value if order.payment_status else 'UNPAID'}', only PAID orders can be refunded.",
+        }
+    if not order.payment_order_code:
+        return {
+            "can_refund": False,
+            "refundable_amount": 0.0,
+            "refund_unavailable_reason": "Order has no PayOS payment reference (payment_order_code missing).",
+        }
+    if refundable <= 0:
+        return {
+            "can_refund": False,
+            "refundable_amount": 0.0,
+            "refund_unavailable_reason": f"Order has already been fully refunded ({already_refunded:,.0f} VND of {fee:,.0f} VND).",
+        }
+    return {
+        "can_refund": True,
+        "refundable_amount": refundable,
+        "refund_unavailable_reason": None,
+    }
 
 
 # ── Tạo payment link ──────────────────────────────────────────────────────────
@@ -336,9 +376,10 @@ async def get_payment_status(
     return PaymentStatusResponse(
         order_id=order_id,
         payment_status=order.payment_status or PaymentStatus.UNPAID,
-        paid_at=to_vn_datetime(order.paid_at),   # trả về với timezone VN (+07:00)
+        paid_at=to_vn_datetime(order.paid_at),
         payment_transaction_id=order.payment_transaction_id,
         amount=order.delivery_fee,
+        **_compute_refund_eligibility(order),
     )
 
 
@@ -472,11 +513,10 @@ REFUND_TYPE_LABELS_EN = {
 }
 
 
-def normalize_refund_type(refund_type: Optional[str], is_full: bool) -> str:
+def _get_refund_label(refund_type: Optional[str]) -> str:
+    """Lấy label hiển thị từ refund_type do FE truyền. Không tự suy ra."""
     rt = (refund_type or "").upper()
-    if rt in REFUND_TYPE_LABELS_EN:
-        return rt
-    return "FULL" if is_full else "PARTIAL"
+    return REFUND_TYPE_LABELS_EN.get(rt, "Refund")
 
 async def execute_order_refund(
     db: AsyncSession,
@@ -509,8 +549,7 @@ async def execute_order_refund(
     order.refund_status = "PENDING"  # waiting for PayOS confirmation
     order.updated_at = now
 
-    kind = normalize_refund_type(refund_type, is_full)
-    kind_label = REFUND_TYPE_LABELS_EN[kind]
+    kind_label = _get_refund_label(refund_type)
 
     try:
         from app.modules.system.models import Notification as _Notif, NotificationType as _NT
@@ -524,11 +563,10 @@ async def execute_order_refund(
                     message=(
                         f"{kind_label} of {amt} for order #{order.id} was issued. Reason: {reason}. "
                         f"Funds usually arrive in 1-3 days."
-                        + (" You can now place a new order with another Hub." if kind == "HUB_CHANGE" else "")
                     ),
                     notifications_type=_NT.PAYMENT,
                     reference_id=f"REFUND_CUSTOMER_{order.id}",
-                    payload=make_payload(f"REFUND_{kind}", order_id=order.id, note=f"{amt} - {reason}"),
+                    payload=make_payload(f"REFUND", order_id=order.id, note=f"{amt} - {reason}"),
                     created_at=now,
                 ))
             for _oid in await get_operator_ids(db):
@@ -585,7 +623,7 @@ async def send_refund_confirmation_email(
         origin_hub=hub_info(origin_hub),
         destination_hub=hub_info(dest_hub),
         frontend_url=settings.FRONTEND_URL,
-        refund_type=normalize_refund_type(refund_type, refund_amount >= (order.delivery_fee or 0)),
+        refund_type=refund_type,  # FE truyền gì thì giữ nguyên
         original_amount=order.delivery_fee,
     )
 
@@ -612,24 +650,21 @@ async def refund_order(
     order = await db.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    
-    if order.payment_status != PaymentStatus.PAID:
-        raise HTTPException(
-            status_code=400, 
-            detail=f"Only paid orders can be refunded. Current status: {order.payment_status.value}"
-        )
-    
-    if not order.payment_order_code:
-        raise HTTPException(status_code=400, detail="Order does not have payment information (order_code)")
-    
-    refund_amount = body.amount or order.delivery_fee
+
+    # ── Kiểm tra điều kiện hoàn tiền (dùng chung logic với status endpoint) ──
+    eligibility = _compute_refund_eligibility(order)
+    if not eligibility["can_refund"]:
+        raise HTTPException(status_code=400, detail=eligibility["refund_unavailable_reason"])
+
+    refund_amount = body.amount if body.amount and body.amount > 0 else eligibility["refundable_amount"]
+
     if refund_amount <= 0:
         raise HTTPException(status_code=400, detail="Refund amount must be greater than 0")
-    
-    if refund_amount > (order.delivery_fee or 0):
+
+    if refund_amount > eligibility["refundable_amount"]:
         raise HTTPException(
-            status_code=400, 
-            detail=f"Refund amount cannot exceed delivery_fee ({order.delivery_fee} VND)"
+            status_code=400,
+            detail=f"Refund amount ({refund_amount:,.0f} VND) exceeds refundable amount ({eligibility['refundable_amount']:,.0f} VND).",
         )
     
     try:
@@ -706,21 +741,11 @@ async def get_transactions(
     Danh sách toàn bộ giao dịch trong hệ thống (Admin only).
     """
     from app.modules.payments.schemas import TransactionResponse
+    from app.modules.missions.models import Order as OrderModel
 
-    result = await db.execute(
-        select(
-            Order.id,
-            Order.customer_id,
-            Order.delivery_fee,
-            Order.payment_status,
-            Order.paid_at,
-            Order.refund_at,
-            Order.refund_amount,
-            Order.refund_reason,
-            Order.created_at,
-        )
-    )
-    rows = result.all()
+    rows = (await db.execute(
+        select(OrderModel).order_by(OrderModel.created_at.desc())
+    )).scalars().all()
 
     transactions = [
         TransactionResponse(
@@ -734,6 +759,7 @@ async def get_transactions(
             refund_amount=r.refund_amount,
             refund_reason=r.refund_reason,
             created_at=r.created_at,
+            **_compute_refund_eligibility(r),
         )
         for r in rows
     ]
