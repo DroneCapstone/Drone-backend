@@ -205,6 +205,7 @@ async def get_outbound_deliveries(
 
         # Map các đơn gộp phụ đang AT_HUB tới đúng Mission/Drone/Pin của chuyến bay gộp
         from types import SimpleNamespace as _SNS
+        from app.modules.missions.models import MissionLeg, MissionLegStatus
         from app.modules.missions.bundle_service import extract_mission_bundle_info
 
         secondary_bundle_map: dict[str, dict] = {}
@@ -230,10 +231,23 @@ async def get_outbound_deliveries(
             )
             .order_by(Mission.id.desc())
         )
-        for brow in bundled_active_res.all():
+        bundled_rows = bundled_active_res.all()
+        bundled_mids = list(dict.fromkeys(brow.mission_id for brow in bundled_rows if brow.mission_id))
+        bundled_legs_by_mid: dict[str, list[MissionLeg]] = {}
+        if bundled_mids:
+            bl_res = await db.execute(
+                select(MissionLeg)
+                .where(MissionLeg.mission_id.in_(bundled_mids))
+                .order_by(MissionLeg.mission_id, MissionLeg.sequence_no)
+            )
+            for lg in bl_res.scalars().all():
+                bundled_legs_by_mid.setdefault(lg.mission_id, []).append(lg)
+
+        for brow in bundled_rows:
             b_meta = extract_mission_bundle_info(
                 _SNS(order_id=brow.primary_order_id, checkpoints_json=brow.checkpoints_json)
             )
+            m_legs = bundled_legs_by_mid.get(brow.mission_id, [])
             for sec_oid in b_meta.get("secondary_order_ids") or []:
                 if sec_oid not in secondary_bundle_map:
                     secondary_bundle_map[sec_oid] = {
@@ -247,6 +261,7 @@ async def get_outbound_deliveries(
                         "battery_serial": brow.battery_serial,
                         "battery_model": brow.battery_model,
                         "bundle_info": b_meta,
+                        "legs": m_legs,
                     }
 
         seen_orders = set()
@@ -270,6 +285,20 @@ async def get_outbound_deliveries(
             eff_bat_id = row.battery_id if row.mission_id else (sec_ctx["battery_id"] if sec_ctx else None)
             eff_bat_serial = row.battery_serial if row.mission_id else (sec_ctx["battery_serial"] if sec_ctx else None)
             eff_bat_model = row.battery_model if row.mission_id else (sec_ctx["battery_model"] if sec_ctx else None)
+
+            # Bảo vệ luồng Relay Hub: với đơn gộp phụ tại Relay Hub, nếu chặng bay tới Relay Hub đó
+            # CHƯA được Technician bấm Confirm Relay Arrival (leg.status != COMPLETED),
+            # giữ handling_status = INCOMING và chưa trả battery_id chặng cũ để FE không nhảy sớm sang chờ Dispatch.
+            if sec_ctx and row.origin_hub_id:
+                incoming_to_relay = [
+                    lg for lg in (sec_ctx.get("legs") or [])
+                    if lg.to_hub_id == row.origin_hub_id
+                ]
+                if incoming_to_relay and not any(lg.status == MissionLegStatus.COMPLETED for lg in incoming_to_relay):
+                    eff_h_status = HandlingStatus.INCOMING
+                    eff_bat_id = None
+                    eff_bat_serial = None
+                    eff_bat_model = None
 
             if sec_ctx:
                 b_info = sec_ctx["bundle_info"]
