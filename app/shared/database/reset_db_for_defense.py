@@ -1777,11 +1777,13 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     stats["seeded_diverse_charging_batteries"] = len(diverse_payload)
     stats["hub_1_7_11_12_battery_mix"] = {h: hub_bat_state_summary.get(h, {}) for h in (1, 7, 11, 12)}
 
-    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức đúng 1 cái (min=1) cho kịch bản demo thay thế -> kích hoạt low-stock
+    # Đảm bảo Nha Be Hub (11) luôn có đủ 12 loại linh kiện ở mức 2 cái (min=1):
+    # - Trước demo: 2 > 1 -> không hiện cảnh báo "Low stock at one or more Hubs"
+    # - Khi demo thay 1 linh kiện: 2 -> 1 (<= min=1) -> kích hoạt cảnh báo Low Stock ngay sau thay thế
     conn.execute(
         text("""
             INSERT INTO hub_supplies (hub_id, part_category_id, quantity, min_stock_threshold, updated_at)
-            SELECT 11, pc.id, 1, 1, NOW()
+            SELECT 11, pc.id, 2, 1, NOW()
             FROM part_categories pc
             WHERE NOT EXISTS (
                 SELECT 1 FROM hub_supplies hs WHERE hs.hub_id = 11 AND hs.part_category_id = pc.id
@@ -1791,8 +1793,34 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     conn.execute(
         text("""
             UPDATE hub_supplies
-            SET quantity = 1, min_stock_threshold = 1, updated_at = NOW()
+            SET quantity = 2, min_stock_threshold = 1, updated_at = NOW()
             WHERE hub_id = 11
+        """)
+    )
+
+    # Đảm bảo Nha Be Hub (11) luôn có sẵn 1 yêu cầu cấp phát linh kiện (Supply Request - AWAITING_SUPPLY) sau clear_demo
+    conn.execute(
+        text("""
+            INSERT INTO replacement_requests (
+                requested_by, hub_id, type, part_category_id, quantity, reason, status, created_at
+            )
+            SELECT
+                a.id,
+                11,
+                'PART',
+                2,
+                2,
+                'Preventive spare stock replenishment for Aurelia X6 Pro propeller sets at Nha Be Hub.',
+                'AWAITING_SUPPLY',
+                NOW()
+            FROM accounts a
+            WHERE a.hub_id = 11
+              AND NOT EXISTS (
+                  SELECT 1 FROM replacement_requests rr
+                  WHERE rr.hub_id = 11 AND rr.type = 'PART' AND rr.part_category_id = 2 AND rr.status = 'AWAITING_SUPPLY'
+              )
+            ORDER BY a.email ASC
+            LIMIT 1
         """)
     )
 
@@ -1800,7 +1828,7 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         text("""
             UPDATE hub_supplies
             SET quantity = GREATEST(quantity, min_stock_threshold + 10, 20), updated_at = NOW()
-            WHERE hub_id != 11 AND quantity < min_stock_threshold
+            WHERE hub_id != 11 AND quantity <= min_stock_threshold
         """)
     )
     stats["refilled_low_supplies"] = r_sup.rowcount

@@ -2680,6 +2680,21 @@ async def swap_battery_at_relay(
             detail=f"Mission must be in AT_HUB status (relay arrival confirmed) before swapping battery. Current: {mission.handling_status}."
         )
 
+    # Bắt buộc chặng bay đến Relay Hub đã được Technician bấm Confirm Relay Arrival (không còn leg IN_PROGRESS)
+    unconfirmed_leg = (await db.execute(
+        select(MissionLeg)
+        .where(
+            MissionLeg.mission_id == mission.id,
+            MissionLeg.status == MissionLegStatus.IN_PROGRESS,
+        )
+        .limit(1)
+    )).scalars().first()
+    if unconfirmed_leg:
+        raise HTTPException(
+            status_code=400,
+            detail="Incoming flight leg has not been confirmed yet. Please confirm relay arrival before swapping battery."
+        )
+
     # Lấy relay hub hiện tại từ drone hoặc leg tiếp theo
     drone = await db.get(Drone, mission.drone_id) if mission.drone_id else None
     if not drone:
@@ -3019,11 +3034,6 @@ async def dispatch_drone(
 
     mission = await _resolve_mission(db, mission_id)
     pending_bg_emails: list[tuple] = []
-    if mission.handling_status != HandlingStatus.READY:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Mission must be in READY status (battery installed/swapped) before dispatch. Current: {mission.handling_status}."
-        )
 
     now = get_vn_naive_datetime()
 
@@ -3033,6 +3043,21 @@ async def dispatch_drone(
         .where(MissionLeg.mission_id == mission.id)
         .order_by(MissionLeg.sequence_no)
     )).scalars().all()
+
+    # Chặn trường hợp drone vừa đáp xuống Relay Hub nhưng Technician chưa bấm Confirm Relay Arrival
+    in_progress_leg = next((lg for lg in all_legs if lg.status == MissionLegStatus.IN_PROGRESS), None)
+    pending_leg = next((lg for lg in all_legs if lg.status == MissionLegStatus.PENDING), None)
+    if in_progress_leg and pending_leg:
+        raise HTTPException(
+            status_code=400,
+            detail="Incoming relay leg has not been confirmed yet. Please confirm relay arrival and swap battery before dispatching the next leg."
+        )
+
+    if mission.handling_status != HandlingStatus.READY:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mission must be in READY status (battery installed/swapped) before dispatch. Current: {mission.handling_status}."
+        )
 
     next_leg = next((lg for lg in all_legs if lg.status == MissionLegStatus.PENDING), None)
     if not next_leg:
