@@ -510,41 +510,69 @@ async def get_live_tracking(
             or is_airborne_stale
         )
 
+        def _short_live_alert(raw_desc: str, hub_label: Optional[str], landed: bool) -> str:
+            """Rút gọn thông báo Incident cho thẻ Live Tracking (1-2 dòng ngắn gọn cho Operator)."""
+            up = (raw_desc or "").upper()
+            target = hub_label or "nearest hub"
+            if "[DISCONNECT" in up or "[SIGNAL LOSS]" in up:
+                return f"[SIGNAL LOSS] Telemetry lost near {target} — field recovery required."
+            if "MOTOR ANOMALY" in up:
+                return (
+                    f"[MOTOR ANOMALY] Safely landed at {target} — awaiting Technician inspection."
+                    if landed
+                    else f"[MOTOR ANOMALY] Abnormal motor vibration — diverting safely to {target}."
+                )
+            if "PROPELLER DAMAGE" in up:
+                return (
+                    f"[PROPELLER DAMAGE] Safely landed at {target} — awaiting Technician inspection."
+                    if landed
+                    else f"[PROPELLER DAMAGE] Rotor vibration detected — diverting safely to {target}."
+                )
+            if "FAILSAFE DIVERT" in up or "[FAILSAFE RTH]" in up:
+                return (
+                    f"[FAILSAFE] Safely landed at {target} — awaiting Technician confirmation."
+                    if landed
+                    else f"[FAILSAFE] Diverting safely to {target}."
+                )
+            # Fallback: cắt bỏ phần checklist & Open-Meteo dài, giữ 1 câu tóm tắt ngắn
+            clean = (raw_desc or "").split("\n")[0]
+            for sep in ("Weather (Open-Meteo):", "Initial Inspection Checklist:", "Inspection Checklist:"):
+                if sep in clean:
+                    clean = clean.split(sep)[0]
+            clean = clean.strip().rstrip(".").strip()
+            if len(clean) > 130:
+                clean = clean[:127].rstrip() + "..."
+            if landed and clean:
+                return f"{clean}. Landed at {target}."
+            return clean or f"In-flight incident — diverting safely to {target}."
+
         if is_disconnected:
             failsafe_status = "DISCONNECTED"
-            failsafe_alert = (
-                inc_desc
-                if inc_desc and ("[DISCONNECT" in inc_desc_upper or "[SIGNAL LOSS]" in inc_desc_upper)
-                else "CONNECTION LOST: Complete telemetry signal loss / potential drone crash!"
-            )
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc_desc, divert_hub_name, landed=False)
         elif inc and ("FAILSAFE DIVERT" in inc_desc_upper or "MOTOR ANOMALY" in inc_desc_upper or "PROPELLER DAMAGE" in inc_desc_upper):
             failsafe_status = "DIVERTED"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description or "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif inc and "[FAILSAFE RTH]" in inc_desc_upper:
             failsafe_status = "RTH"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description or "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif mission.status == MissionStatus.INCIDENT_RETURN:
             failsafe_status = "RTH"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            base_inc_msg = inc.description if inc else "In-flight incident — Drone is returning safely to Hub."
-            failsafe_alert = f"{base_inc_msg}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description if inc else "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif bat_pct is not None and bat_pct < 20:
             failsafe_status = "WARNING"
             failsafe_alert = f"Low battery warning: {bat_pct}% (approaching 20% safety threshold)"
