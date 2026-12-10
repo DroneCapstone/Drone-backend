@@ -3075,7 +3075,7 @@ async def compute_mission_routes_internal(
             wait_min=int(hub_wait_times.get(7, 0)) if hub_wait_times.get(7, 0) != float("inf") else 0,
             is_fallback=False,
             speed_mps=15.0,
-            altitude_m=60.0,
+            altitude_m=80.0,
             profile_name="Express Fast Relay",
         )
         cand_eng_demo = await _build_multi_hop_relay_route_data(
