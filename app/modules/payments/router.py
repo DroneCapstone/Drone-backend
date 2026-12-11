@@ -527,16 +527,46 @@ async def execute_order_refund(
     refund_type: Optional[str] = None,
 ) -> datetime:
     """
-    Call PayOS refund, update the Order and notify Customer, Operators and Admins.
+    Hoàn tiền qua PayOS Payout API (SDK v1.1.1+).
+    Dùng payouts.batch.create() để chuyển tiền trực tiếp về TK ngân hàng khách.
     Does NOT commit: the caller commits. Raises if PayOS fails.
     """
+    import time as _time
+    from payos.types import PayoutBatchRequest, PayoutBatchItem
+
     payos = get_payos()
-    await asyncio.to_thread(
-        payos.refund,
-        orderId=order.payment_order_code,
-        amount=int(refund_amount),
-        description=reason[:255],
+
+    # Lấy thông tin tài khoản ngân hàng khách từ payment info
+    to_bin = order.payment_bin
+    to_account_number = order.payment_account_number
+
+    if not to_bin or not to_account_number:
+        raise Exception(
+            "Cannot refund: customer bank account information (bin, account_number) is missing. "
+            "Payment may have been made via checkout URL without VietQR data."
+        )
+
+    reference_id = f"refund_{order.id}_{int(_time.time())}"
+
+    payout_batch = await asyncio.to_thread(
+        payos.payouts.batch.create,
+        PayoutBatchRequest(
+            reference_id=reference_id,
+            category=["refund"],
+            validate_destination=True,
+            payouts=[
+                PayoutBatchItem(
+                    reference_id=f"{reference_id}_1",
+                    amount=int(refund_amount),
+                    description=f"Refund {order.id}: {reason[:100]}",
+                    to_bin=to_bin,
+                    to_account_number=to_account_number,
+                )
+            ],
+        ),
     )
+    if not payout_batch or not getattr(payout_batch, "id", None):
+        raise Exception("PayOS Payout API did not return a valid payout batch ID.")
 
     now = get_vn_naive_datetime()
     is_full = refund_amount >= (order.delivery_fee or 0)
