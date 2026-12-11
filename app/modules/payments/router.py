@@ -527,46 +527,12 @@ async def execute_order_refund(
     refund_type: Optional[str] = None,
 ) -> datetime:
     """
-    Hoàn tiền qua PayOS Payout API (SDK v1.1.1+).
-    Dùng payouts.batch.create() để chuyển tiền trực tiếp về TK ngân hàng khách.
-    Does NOT commit: the caller commits. Raises if PayOS fails.
+    Ghi nhận hoàn tiền trong hệ thống.
+    PayOS Payout chưa được kích hoạt → Admin tự chuyển khoản thủ công ngoài hệ thống.
+    Does NOT commit: the caller commits.
     """
-    import time as _time
-    from payos.types import PayoutBatchRequest, PayoutBatchItem
-
-    payos = get_payos()
-
-    # Lấy thông tin tài khoản ngân hàng khách từ payment info
-    to_bin = order.payment_bin
-    to_account_number = order.payment_account_number
-
-    if not to_bin or not to_account_number:
-        raise Exception(
-            "Cannot refund: customer bank account information (bin, account_number) is missing. "
-            "Payment may have been made via checkout URL without VietQR data."
-        )
-
-    reference_id = f"refund_{order.id}_{int(_time.time())}"
-
-    payout_batch = await asyncio.to_thread(
-        payos.payouts.batch.create,
-        PayoutBatchRequest(
-            reference_id=reference_id,
-            category=["refund"],
-            validate_destination=True,
-            payouts=[
-                PayoutBatchItem(
-                    reference_id=f"{reference_id}_1",
-                    amount=int(refund_amount),
-                    description=f"Refund {order.id}: {reason[:100]}",
-                    to_bin=to_bin,
-                    to_account_number=to_account_number,
-                )
-            ],
-        ),
-    )
-    if not payout_batch or not getattr(payout_batch, "id", None):
-        raise Exception("PayOS Payout API did not return a valid payout batch ID.")
+    # Không gọi PayOS API — Admin tự chuyển khoản thủ công
+    # Hệ thống chỉ ghi nhận refund và thông báo
 
     now = get_vn_naive_datetime()
     is_full = refund_amount >= (order.delivery_fee or 0)
@@ -709,7 +675,7 @@ async def refund_order(
         )
 
         return RefundResponse(
-            message="Refund processed successfully",
+            message=f"Refund of {int(refund_amount):,} VND recorded. Please manually transfer to customer's bank account: {order.payment_account_name or 'N/A'} - {order.payment_account_number or 'N/A'} (Bank BIN: {order.payment_bin or 'N/A'}).",
             order_id=order_id,
             refund_amount=refund_amount,
             refund_reason=body.reason,
