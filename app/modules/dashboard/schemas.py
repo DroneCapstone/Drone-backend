@@ -83,9 +83,7 @@ class AdminRevenue(BaseModel):
     this_month: float
     paid_orders: int
     pending_payments: float
-    refunds: float
-    pending_refunds: float = 0.0    # Refund đã ghi nhận nhưng chưa chuyển khoản
-    completed_refunds: float = 0.0  # Refund đã chuyển khoản xong
+    refunds: float            # Tổng tiền đã hoàn (completed)
     gross_revenue: Optional[float] = None
     total_expenses: Optional[float] = None
 

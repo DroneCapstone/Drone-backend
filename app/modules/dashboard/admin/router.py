@@ -175,14 +175,6 @@ async def admin_dashboard(
             select(func.coalesce(func.sum(Order.refund_amount), 0.0))
             .where(Order.payment_status == PaymentStatus.REFUNDED)
             .scalar_subquery(),
-            # pending_refunds: refund đã ghi nhận nhưng refund_status = PENDING
-            select(func.coalesce(func.sum(Order.refund_amount), 0.0))
-            .where(Order.refund_amount > 0, Order.refund_status == "PENDING")
-            .scalar_subquery(),
-            # completed_refunds: refund đã hoàn thành (refund_status = COMPLETED)
-            select(func.coalesce(func.sum(Order.refund_amount), 0.0))
-            .where(Order.refund_amount > 0, Order.refund_status == "COMPLETED")
-            .scalar_subquery(),
             select(func.coalesce(func.sum(cast(ActivityLog.details_json["acquisition_cost"].as_string(), Float)), 0.0))
             .where(
                 ActivityLog.action.in_(["DRONE_ACQUISITION", "BATTERY_BATCH_IMPORT", "BATTERY_ADD"]),
@@ -227,21 +219,19 @@ async def admin_dashboard(
 
     pending_payments_result = float(scalars_row[0] or 0.0)
     refunds_result = float(scalars_row[1] or 0.0)
-    pending_refunds_result = float(scalars_row[2] or 0.0)
-    completed_refunds_result = float(scalars_row[3] or 0.0)
-    total_expenses = round(float(scalars_row[4] or 0.0) + float(scalars_row[5] or 0.0), 2)
-    ai_count = int(scalars_row[6] or 0)
-    pending_alerts = int(scalars_row[7] or 0)
-    open_incidents = int(scalars_row[8] or 0)
-    total_audit = int(scalars_row[9] or 0)
-    total_orders = int(scalars_row[10] or 0)
-    successful_orders = int(scalars_row[11] or 0)
-    refunded_orders = int(scalars_row[12] or 0)
-    cancelled_orders = int(scalars_row[13] or 0)
+    total_expenses = round(float(scalars_row[2] or 0.0) + float(scalars_row[3] or 0.0), 2)
+    ai_count = int(scalars_row[4] or 0)
+    pending_alerts = int(scalars_row[5] or 0)
+    open_incidents = int(scalars_row[6] or 0)
+    total_audit = int(scalars_row[7] or 0)
+    total_orders = int(scalars_row[8] or 0)
+    successful_orders = int(scalars_row[9] or 0)
+    refunded_orders = int(scalars_row[10] or 0)
+    cancelled_orders = int(scalars_row[11] or 0)
 
     gross_total = round(float(total_rev), 2)
-    # Net revenue chỉ trừ completed_refunds (không trừ pending_refunds chưa thực tế chuyển tiền)
-    net_total = round(gross_total - total_expenses - completed_refunds_result, 2)
+    # Net revenue trừ toàn bộ refund đã hoàn
+    net_total = round(gross_total - total_expenses - refunds_result, 2)
     revenue = AdminRevenue(
         total=net_total,
         today=round(float(today_rev), 2),
@@ -249,8 +239,6 @@ async def admin_dashboard(
         paid_orders=int(paid_orders),
         pending_payments=round(pending_payments_result, 2),
         refunds=round(refunds_result, 2),
-        pending_refunds=round(pending_refunds_result, 2),
-        completed_refunds=round(completed_refunds_result, 2),
         gross_revenue=gross_total,
         total_expenses=total_expenses,
     )
