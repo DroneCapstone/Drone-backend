@@ -542,7 +542,7 @@ async def execute_order_refund(
     order.refund_at = now
     order.refund_amount = refund_amount
     order.refund_reason = reason
-    order.refund_status = "PENDING"  # waiting for PayOS confirmation
+    order.refund_status = "COMPLETED"  # Admin tự chuyển khoản thủ công — không cần chờ PayOS
     order.updated_at = now
 
     kind_label = _get_refund_label(refund_type)
