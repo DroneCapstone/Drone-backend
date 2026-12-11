@@ -68,6 +68,10 @@ class PaymentStatusResponse(BaseModel):
     can_refund: bool = False
     refundable_amount: float = 0.0
     refund_unavailable_reason: Optional[str] = None
+    # Thông tin tài khoản ngân hàng (chỉ Admin thấy — dùng để hiển thị trước khi Confirm Refund)
+    payment_account_name: Optional[str] = None
+    payment_account_number: Optional[str] = None
+    payment_bin: Optional[str] = None
 
 
 class RefundRequest(BaseModel):
@@ -379,12 +383,16 @@ async def get_payment_status(
         except Exception:
             pass  # Nếu PayOS lỗi thì trả về status hiện tại trong DB
 
+    is_admin = user.role.value in ("Admin",) if hasattr(user.role, "value") else str(user.role) in ("Admin",)
     return PaymentStatusResponse(
         order_id=order_id,
         payment_status=order.payment_status or PaymentStatus.UNPAID,
         paid_at=to_vn_datetime(order.paid_at),
         payment_transaction_id=order.payment_transaction_id,
         amount=order.delivery_fee,
+        payment_account_name=order.payment_account_name if is_admin else None,
+        payment_account_number=order.payment_account_number if is_admin else None,
+        payment_bin=order.payment_bin if is_admin else None,
         **_compute_refund_eligibility(order),
     )
 
