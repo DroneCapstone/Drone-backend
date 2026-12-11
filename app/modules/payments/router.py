@@ -99,13 +99,18 @@ class RefundResponse(BaseModel):
 
 def _compute_refund_eligibility(order: Order) -> dict:
     """
-    Tính toán khả năng hoàn tiền của một đơn hàng.
-    Trả về: can_refund, refundable_amount, refund_unavailable_reason
+    Tính toán khả năng hoàn tiền.
+    Business Rule: mỗi order chỉ được refund 1 lần duy nhất.
     """
     fee = float(order.delivery_fee or 0)
-    already_refunded = float(order.refund_amount or 0)
-    refundable = round(max(0.0, fee - already_refunded), 2)
 
+    # Đã refund rồi (bất kể partial hay full) → không cho refund nữa
+    if order.payment_status == PaymentStatus.REFUNDED:
+        return {
+            "can_refund": False,
+            "refundable_amount": 0.0,
+            "refund_unavailable_reason": f"Order has already been refunded ({float(order.refund_amount or 0):,.0f} VND). Each order can only be refunded once.",
+        }
     if order.payment_status != PaymentStatus.PAID:
         return {
             "can_refund": False,
@@ -118,15 +123,9 @@ def _compute_refund_eligibility(order: Order) -> dict:
             "refundable_amount": 0.0,
             "refund_unavailable_reason": "Order has no PayOS payment reference (payment_order_code missing).",
         }
-    if refundable <= 0:
-        return {
-            "can_refund": False,
-            "refundable_amount": 0.0,
-            "refund_unavailable_reason": f"Order has already been fully refunded ({already_refunded:,.0f} VND of {fee:,.0f} VND).",
-        }
     return {
         "can_refund": True,
-        "refundable_amount": refundable,
+        "refundable_amount": fee,
         "refund_unavailable_reason": None,
     }
 
@@ -550,9 +549,9 @@ async def execute_order_refund(
     from app.modules.system.models import ActivityLog
 
     now = get_vn_naive_datetime()
-    is_full = refund_amount >= (order.delivery_fee or 0)
-    if is_full:
-        order.payment_status = PaymentStatus.REFUNDED
+    # Business Rule: luôn set REFUNDED sau khi refund (bất kể partial hay full)
+    # Mỗi order chỉ được refund 1 lần duy nhất
+    order.payment_status = PaymentStatus.REFUNDED
     order.refund_at = now
     order.refund_amount = refund_amount
     order.refund_reason = reason
