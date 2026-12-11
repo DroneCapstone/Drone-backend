@@ -3475,7 +3475,10 @@ async def compute_mission_routes_internal(
 
     # Đảm bảo tính nhất quán toàn mạng lưới: nếu cả ENG và DETOUR (loại detour khả thi, không phải dispatch/fallback)
     # cùng tồn tại mà DETOUR có năng lượng dự đoán thấp hơn ENG -> hoán đổi vai trò để ENG luôn là tuyến tiết kiệm năng lượng nhất.
+    # Trường hợp FAST và ENG đã gộp thành "Express & Energy Saver" nhưng DETOUR lại ít Wh hơn -> tách nhãn:
+    # FAST giữ "Express Fast", còn tuyến ít Wh hơn nhận đúng vai trò "Energy Saver" (ENG).
     eng_entry = next((r for r in raw_routes if r.get("key") == "ENG"), None)
+    fast_entry = next((r for r in raw_routes if r.get("key") == "FAST"), None)
     detour_entry = next((r for r in raw_routes if r.get("key") == "DETOUR" and r.get("type") == "detour"), None)
     if eng_entry and detour_entry:
         ed = eng_entry["data"]
@@ -3502,6 +3505,32 @@ async def compute_mission_routes_internal(
                 f"Alternate Corridor Relay ({det_spd_k} km/h • Altitude {det_alt_m}m)"
                 if len(dd_new.get("path") or []) >= 3
                 else f"Alternate Corridor ({det_spd_k} km/h • Altitude {det_alt_m}m)"
+            )
+    elif fast_entry and detour_entry and fast_entry["data"].get("_merged_fast_eco"):
+        fd = fast_entry["data"]
+        dd = detour_entry["data"]
+        if (
+            not dd.get("is_fallback")
+            and not dd.get("has_bad_weather")
+            and not dd.get("override_cross_hub")
+            and float(dd.get("predictedEnergyWh") or 0.0) < float(fd.get("predictedEnergyWh") or 0.0)
+        ):
+            fd["_merged_fast_eco"] = False
+            fast_spd_k = round(float(fd.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            fast_alt_m = int(round(float(fd.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            fd["speed_profile_label"] = (
+                f"Express Fast Relay ({fast_spd_k} km/h • Altitude {fast_alt_m}m)"
+                if len(fd.get("path") or []) >= 3
+                else f"Express Fast Direct ({fast_spd_k} km/h • Altitude {fast_alt_m}m)"
+            )
+            detour_entry["key"] = "ENG"
+            detour_entry["type"] = "energy"
+            eng_spd_k = round(float(dd.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            eng_alt_m = int(round(float(dd.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            dd["speed_profile_label"] = (
+                f"Energy Saver Relay ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+                if len(dd.get("path") or []) >= 3
+                else f"Energy Saver Direct ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
             )
 
     # ── Điều phối Drone từ Hub khác (Cross-Hub Drone Dispatch khi Hub gốc hết Drone / hết Pin) ──
