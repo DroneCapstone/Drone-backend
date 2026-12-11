@@ -3473,6 +3473,37 @@ async def compute_mission_routes_internal(
             deduped_routes.append(entry)
     raw_routes = deduped_routes
 
+    # Đảm bảo tính nhất quán toàn mạng lưới: nếu cả ENG và DETOUR (loại detour khả thi, không phải dispatch/fallback)
+    # cùng tồn tại mà DETOUR có năng lượng dự đoán thấp hơn ENG -> hoán đổi vai trò để ENG luôn là tuyến tiết kiệm năng lượng nhất.
+    eng_entry = next((r for r in raw_routes if r.get("key") == "ENG"), None)
+    detour_entry = next((r for r in raw_routes if r.get("key") == "DETOUR" and r.get("type") == "detour"), None)
+    if eng_entry and detour_entry:
+        ed = eng_entry["data"]
+        dd = detour_entry["data"]
+        if (
+            not dd.get("is_fallback")
+            and not dd.get("has_bad_weather")
+            and not dd.get("override_cross_hub")
+            and float(dd.get("predictedEnergyWh") or 0.0) < float(ed.get("predictedEnergyWh") or 0.0)
+        ):
+            eng_entry["data"], detour_entry["data"] = dd, ed
+            ed_new = eng_entry["data"]
+            dd_new = detour_entry["data"]
+            eng_spd_k = round(float(ed_new.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            eng_alt_m = int(round(float(ed_new.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            det_spd_k = round(float(dd_new.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            det_alt_m = int(round(float(dd_new.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            ed_new["speed_profile_label"] = (
+                f"Energy Saver Relay ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+                if len(ed_new.get("path") or []) >= 3
+                else f"Energy Saver Direct ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+            )
+            dd_new["speed_profile_label"] = (
+                f"Alternate Corridor Relay ({det_spd_k} km/h • Altitude {det_alt_m}m)"
+                if len(dd_new.get("path") or []) >= 3
+                else f"Alternate Corridor ({det_spd_k} km/h • Altitude {det_alt_m}m)"
+            )
+
     # ── Điều phối Drone từ Hub khác (Cross-Hub Drone Dispatch khi Hub gốc hết Drone / hết Pin) ──
     d_disp = 0.0
     e_disp = 0.0
