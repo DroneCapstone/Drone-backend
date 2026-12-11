@@ -12,7 +12,7 @@ bcrypt>=4.0.0
 httpx>=0.27.0
 greenlet>=3.0.0
 pandas>=2.0.0
-payos==0.1.7
+payos==1.1.1
 # ML Dependencies
 catboost>=1.2.0
 xgboost>=2.0.0
