@@ -510,41 +510,69 @@ async def get_live_tracking(
             or is_airborne_stale
         )
 
+        def _short_live_alert(raw_desc: str, hub_label: Optional[str], landed: bool) -> str:
+            """Rút gọn thông báo Incident cho thẻ Live Tracking (1-2 dòng ngắn gọn cho Operator)."""
+            up = (raw_desc or "").upper()
+            target = hub_label or "nearest hub"
+            if "[DISCONNECT" in up or "[SIGNAL LOSS]" in up:
+                return f"[SIGNAL LOSS] Telemetry lost near {target} — field recovery required."
+            if "MOTOR ANOMALY" in up:
+                return (
+                    f"[MOTOR ANOMALY] Safely landed at {target} — awaiting Technician inspection."
+                    if landed
+                    else f"[MOTOR ANOMALY] Abnormal motor vibration — diverting safely to {target}."
+                )
+            if "PROPELLER DAMAGE" in up:
+                return (
+                    f"[PROPELLER DAMAGE] Safely landed at {target} — awaiting Technician inspection."
+                    if landed
+                    else f"[PROPELLER DAMAGE] Rotor vibration detected — diverting safely to {target}."
+                )
+            if "FAILSAFE DIVERT" in up or "[FAILSAFE RTH]" in up:
+                return (
+                    f"[FAILSAFE] Safely landed at {target} — awaiting Technician confirmation."
+                    if landed
+                    else f"[FAILSAFE] Diverting safely to {target}."
+                )
+            # Fallback: cắt bỏ phần checklist & Open-Meteo dài, giữ 1 câu tóm tắt ngắn
+            clean = (raw_desc or "").split("\n")[0]
+            for sep in ("Weather (Open-Meteo):", "Initial Inspection Checklist:", "Inspection Checklist:"):
+                if sep in clean:
+                    clean = clean.split(sep)[0]
+            clean = clean.strip().rstrip(".").strip()
+            if len(clean) > 130:
+                clean = clean[:127].rstrip() + "..."
+            if landed and clean:
+                return f"{clean}. Landed at {target}."
+            return clean or f"In-flight incident — diverting safely to {target}."
+
         if is_disconnected:
             failsafe_status = "DISCONNECTED"
-            failsafe_alert = (
-                inc_desc
-                if inc_desc and ("[DISCONNECT" in inc_desc_upper or "[SIGNAL LOSS]" in inc_desc_upper)
-                else "CONNECTION LOST: Complete telemetry signal loss / potential drone crash!"
-            )
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc_desc, divert_hub_name, landed=False)
         elif inc and ("FAILSAFE DIVERT" in inc_desc_upper or "MOTOR ANOMALY" in inc_desc_upper or "PROPELLER DAMAGE" in inc_desc_upper):
             failsafe_status = "DIVERTED"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description or "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif inc and "[FAILSAFE RTH]" in inc_desc_upper:
             failsafe_status = "RTH"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            failsafe_alert = f"{inc.description}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description or "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif mission.status == MissionStatus.INCIDENT_RETURN:
             failsafe_status = "RTH"
-            landed_note = " [Landed at Hub — Awaiting Technician Confirmation]" if mission.arrived_at is not None else ""
-            base_inc_msg = inc.description if inc else "In-flight incident — Drone is returning safely to Hub."
-            failsafe_alert = f"{base_inc_msg}{landed_note}"
             is_diverted = True
             divert_hub_id = mission.destination_hub_id or mission.origin_hub_id
             if divert_hub_id and divert_hub_id in hubs_map:
                 divert_hub_name = hubs_map[divert_hub_id].name
+            failsafe_alert = _short_live_alert(inc.description if inc else "", divert_hub_name, landed=(mission.arrived_at is not None))
         elif bat_pct is not None and bat_pct < 20:
             failsafe_status = "WARNING"
             failsafe_alert = f"Low battery warning: {bat_pct}% (approaching 20% safety threshold)"
@@ -3047,7 +3075,7 @@ async def compute_mission_routes_internal(
             wait_min=int(hub_wait_times.get(7, 0)) if hub_wait_times.get(7, 0) != float("inf") else 0,
             is_fallback=False,
             speed_mps=15.0,
-            altitude_m=60.0,
+            altitude_m=80.0,
             profile_name="Express Fast Relay",
         )
         cand_eng_demo = await _build_multi_hop_relay_route_data(
@@ -3444,6 +3472,66 @@ async def compute_mission_routes_internal(
             seen_sigs.add(sig)
             deduped_routes.append(entry)
     raw_routes = deduped_routes
+
+    # Đảm bảo tính nhất quán toàn mạng lưới: nếu cả ENG và DETOUR (loại detour khả thi, không phải dispatch/fallback)
+    # cùng tồn tại mà DETOUR có năng lượng dự đoán thấp hơn ENG -> hoán đổi vai trò để ENG luôn là tuyến tiết kiệm năng lượng nhất.
+    # Trường hợp FAST và ENG đã gộp thành "Express & Energy Saver" nhưng DETOUR lại ít Wh hơn -> tách nhãn:
+    # FAST giữ "Express Fast", còn tuyến ít Wh hơn nhận đúng vai trò "Energy Saver" (ENG).
+    eng_entry = next((r for r in raw_routes if r.get("key") == "ENG"), None)
+    fast_entry = next((r for r in raw_routes if r.get("key") == "FAST"), None)
+    detour_entry = next((r for r in raw_routes if r.get("key") == "DETOUR" and r.get("type") == "detour"), None)
+    if eng_entry and detour_entry:
+        ed = eng_entry["data"]
+        dd = detour_entry["data"]
+        if (
+            not dd.get("is_fallback")
+            and not dd.get("has_bad_weather")
+            and not dd.get("override_cross_hub")
+            and float(dd.get("predictedEnergyWh") or 0.0) < float(ed.get("predictedEnergyWh") or 0.0)
+        ):
+            eng_entry["data"], detour_entry["data"] = dd, ed
+            ed_new = eng_entry["data"]
+            dd_new = detour_entry["data"]
+            eng_spd_k = round(float(ed_new.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            eng_alt_m = int(round(float(ed_new.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            det_spd_k = round(float(dd_new.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            det_alt_m = int(round(float(dd_new.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            ed_new["speed_profile_label"] = (
+                f"Energy Saver Relay ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+                if len(ed_new.get("path") or []) >= 3
+                else f"Energy Saver Direct ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+            )
+            dd_new["speed_profile_label"] = (
+                f"Alternate Corridor Relay ({det_spd_k} km/h • Altitude {det_alt_m}m)"
+                if len(dd_new.get("path") or []) >= 3
+                else f"Alternate Corridor ({det_spd_k} km/h • Altitude {det_alt_m}m)"
+            )
+    elif fast_entry and detour_entry and fast_entry["data"].get("_merged_fast_eco"):
+        fd = fast_entry["data"]
+        dd = detour_entry["data"]
+        if (
+            not dd.get("is_fallback")
+            and not dd.get("has_bad_weather")
+            and not dd.get("override_cross_hub")
+            and float(dd.get("predictedEnergyWh") or 0.0) < float(fd.get("predictedEnergyWh") or 0.0)
+        ):
+            fd["_merged_fast_eco"] = False
+            fast_spd_k = round(float(fd.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            fast_alt_m = int(round(float(fd.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            fd["speed_profile_label"] = (
+                f"Express Fast Relay ({fast_spd_k} km/h • Altitude {fast_alt_m}m)"
+                if len(fd.get("path") or []) >= 3
+                else f"Express Fast Direct ({fast_spd_k} km/h • Altitude {fast_alt_m}m)"
+            )
+            detour_entry["key"] = "ENG"
+            detour_entry["type"] = "energy"
+            eng_spd_k = round(float(dd.get("flight_speed_mps") or FIXED_CRUISE_SPEED_MPS) * 3.6)
+            eng_alt_m = int(round(float(dd.get("flight_altitude_m") or FIXED_CRUISE_ALTITUDE_M)))
+            dd["speed_profile_label"] = (
+                f"Energy Saver Relay ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+                if len(dd.get("path") or []) >= 3
+                else f"Energy Saver Direct ({eng_spd_k} km/h • Altitude {eng_alt_m}m)"
+            )
 
     # ── Điều phối Drone từ Hub khác (Cross-Hub Drone Dispatch khi Hub gốc hết Drone / hết Pin) ──
     d_disp = 0.0

@@ -1833,6 +1833,70 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
     )
     stats["refilled_low_supplies"] = r_sup.rowcount
 
+    # ── 1c. Bổ sung bình luận & đánh giá thực tế cho màn Admin -> Reports (Customer Reviews) ──
+    _review_templates = [
+        (5, "Fast drone delivery and package arrived at the hub in perfect condition."),
+        (5, "Very smooth pickup process at the destination hub. Real-time tracking was super helpful."),
+        (5, "Impressed by the on-time express delivery despite afternoon traffic across the river."),
+        (4, "Package was well-handled and delivered ahead of schedule. Pickup notification arrived promptly."),
+        (5, "Reliable service for urgent documents. Will definitely use DroneOptAI again."),
+        (4, "Great delivery speed and friendly hub technician during handover."),
+        (5, "Accurate ETA and clear status updates from origin drop-off to final hub arrival."),
+        (4, "Overall very satisfied. Slight wait at the relay hub due to wind, but still arrived safely."),
+        (5, "Zero damage to fragile electronics parcel. Excellent automated flight tracking."),
+        (3, "Delivery took a bit longer than expected during light rain, but the parcel arrived intact."),
+    ]
+    # 1) Điền comment cho các đánh giá cũ đang để trống (NULL / "")
+    empty_rating_ids = [
+        r[0]
+        for r in conn.execute(
+            text("SELECT id FROM delivery_ratings WHERE comment IS NULL OR TRIM(comment) = '' ORDER BY id ASC")
+        ).fetchall()
+    ]
+    for idx_er, rid in enumerate(empty_rating_ids):
+        _, cmt_text = _review_templates[idx_er % len(_review_templates)]
+        conn.execute(
+            text("UPDATE delivery_ratings SET comment = :cmt WHERE id = :rid"),
+            {"cmt": cmt_text, "rid": rid},
+        )
+    # 2) Seed thêm đánh giá cho các đơn COMPLETED / DELIVERED_TO_HUB chưa có rating (đủ ~11 reviews đa dạng sao)
+    existing_rating_cnt = int(conn.execute(text("SELECT COUNT(*) FROM delivery_ratings")).scalar() or 0)
+    target_reviews = 11
+    if existing_rating_cnt < target_reviews:
+        need_n = target_reviews - existing_rating_cnt
+        unrated_orders = conn.execute(
+            text("""
+                SELECT o.id, o.customer_id, COALESCE(o.updated_at, o.created_at, NOW()) AS rated_at
+                FROM orders o
+                WHERE o.status::text IN ('DELIVERED_TO_CUSTOMER', 'DELIVERED_TO_HUB')
+                  AND o.customer_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM delivery_ratings dr WHERE dr.order_id = o.id)
+                ORDER BY o.created_at DESC
+                LIMIT :lim
+            """),
+            {"lim": need_n},
+        ).mappings().all()
+        for idx_u, uo in enumerate(unrated_orders):
+            stars, cmt_text = _review_templates[(len(empty_rating_ids) + idx_u) % len(_review_templates)]
+            rated_at = uo["rated_at"]
+            if getattr(rated_at, "tzinfo", None) is not None:
+                rated_at = rated_at.replace(tzinfo=None)
+            conn.execute(
+                text("""
+                    INSERT INTO delivery_ratings (order_id, customer_id, rating, comment, created_at)
+                    VALUES (:oid, :cid, :rating, :cmt, :cat)
+                    ON CONFLICT (order_id) DO NOTHING
+                """),
+                {
+                    "oid": uo["id"],
+                    "cid": uo["customer_id"],
+                    "rating": stars,
+                    "cmt": cmt_text,
+                    "cat": rated_at,
+                },
+            )
+    stats["seeded_delivery_ratings"] = int(conn.execute(text("SELECT COUNT(*) FROM delivery_ratings")).scalar() or 0)
+
     # ── 2. Seed các đơn AT_HUB (PAID) dự phòng cho kịch bản gộp đơn tại Relay Hub ──
     # - Đơn 1 (chính cho Xuan Hoa -> Nha Be qua Tan Hung): Tan Hung (7) -> Nha Be (11), 1.5 kg NORMAL
     # - Đơn 2 (dự phòng nếu Recommended qua Khanh Hoi): Khanh Hoi (5) -> Nha Be (11), 1.5 kg NORMAL
