@@ -82,8 +82,8 @@ class AdminRevenue(BaseModel):
     today: float
     this_month: float
     paid_orders: int
-    pending_payments: float   # Không có module payment -> 0
-    refunds: float            # Không có module payment -> 0
+    pending_payments: float
+    refunds: float            # Tổng tiền đã hoàn (completed)
     gross_revenue: Optional[float] = None
     total_expenses: Optional[float] = None
 

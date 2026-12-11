@@ -230,7 +230,8 @@ async def admin_dashboard(
     cancelled_orders = int(scalars_row[11] or 0)
 
     gross_total = round(float(total_rev), 2)
-    net_total = round(gross_total - total_expenses, 2)
+    # Net revenue trừ toàn bộ refund đã hoàn
+    net_total = round(gross_total - total_expenses - refunds_result, 2)
     revenue = AdminRevenue(
         total=net_total,
         today=round(float(today_rev), 2),

@@ -80,9 +80,15 @@ class RefundRequest(BaseModel):
 class RefundResponse(BaseModel):
     message: str
     order_id: str
+    refund_id: str  # Unique ID cho lần refund này (từ activity_logs)
+    refund_status: str  # COMPLETED
     refund_amount: float
     refund_reason: str
     refund_at: datetime
+    # Thông tin tài khoản nhận tiền (chỉ Admin thấy)
+    payment_account_name: Optional[str] = None
+    payment_account_number: Optional[str] = None
+    payment_bin: Optional[str] = None
 
 
 # ── Shared refund eligibility helper ─────────────────────────────────────────
@@ -525,28 +531,56 @@ async def execute_order_refund(
     reason: str,
     initiated_by: str = "Admin",
     refund_type: Optional[str] = None,
-) -> datetime:
+) -> tuple[datetime, str]:
     """
     Ghi nhận hoàn tiền trong hệ thống.
     PayOS Payout chưa được kích hoạt → Admin tự chuyển khoản thủ công ngoài hệ thống.
+    Returns: (now, refund_id)
     Does NOT commit: the caller commits.
     """
-    # Không gọi PayOS API — Admin tự chuyển khoản thủ công
-    # Hệ thống chỉ ghi nhận refund và thông báo
+    import uuid as _uuid
+    from app.modules.system.models import ActivityLog
 
     now = get_vn_naive_datetime()
     is_full = refund_amount >= (order.delivery_fee or 0)
-    # Hoàn một phần (vd: đền bù trễ SLA) -> đơn vẫn giữ PAID; hoàn toàn bộ -> REFUNDED
     if is_full:
         order.payment_status = PaymentStatus.REFUNDED
     order.refund_at = now
     order.refund_amount = refund_amount
     order.refund_reason = reason
-    order.refund_status = "PENDING"  # waiting for PayOS confirmation
+    order.refund_status = "COMPLETED"
     order.updated_at = now
 
-    kind_label = _get_refund_label(refund_type)
+    # ── Tạo refund_id duy nhất cho lần refund này ────────────────────────────
+    refund_id = f"REF-{order.id}-{_uuid.uuid4().hex[:8].upper()}"
 
+    # ── Lưu refund history vào activity_logs ─────────────────────────────────
+    db.add(ActivityLog(
+        user_email=initiated_by,
+        role="ADMIN",
+        action="ORDER_REFUND",
+        resource_type="order",
+        resource_id=order.id,
+        description=f"{_get_refund_label(refund_type)} of {int(refund_amount):,} VND for Order #{order.id}. Reason: {reason}",
+        status="success",
+        details_json={
+            "refund_id": refund_id,
+            "order_id": order.id,
+            "refund_amount": refund_amount,
+            "refund_type": refund_type,
+            "refund_reason": reason,
+            "refund_status": "COMPLETED",
+            "is_full_refund": is_full,
+            "payment_account_name": order.payment_account_name,
+            "payment_account_number": order.payment_account_number,
+            "payment_bin": order.payment_bin,
+            "initiated_by": initiated_by,
+            "refund_at": now.isoformat(),
+        },
+        created_at=now,
+    ))
+
+    kind_label = _get_refund_label(refund_type)
     try:
         from app.modules.system.models import Notification as _Notif, NotificationType as _NT
         from app.shared.workers import get_operator_ids, get_admin_ids
@@ -555,13 +589,13 @@ async def execute_order_refund(
             if order.customer_id:
                 db.add(_Notif(
                     user_id=str(order.customer_id),
-                    title=f"{kind_label} processed for Order #{order.id}",
+                    title=f"{kind_label} recorded for Order #{order.id}",
                     message=(
-                        f"{kind_label} of {amt} for order #{order.id} was issued. Reason: {reason}. "
-                        f"Funds usually arrive in 1-3 days."
+                        f"{kind_label} of {amt} for order #{order.id} has been recorded. "
+                        f"Reason: {reason}. Admin will transfer funds to your bank account shortly."
                     ),
                     notifications_type=_NT.PAYMENT,
-                    reference_id=f"REFUND_CUSTOMER_{order.id}",
+                    reference_id=f"REFUND_CUSTOMER_{order.id}_{refund_id}",
                     payload=make_payload(f"REFUND", order_id=order.id, note=f"{amt} - {reason}"),
                     created_at=now,
                 ))
@@ -569,23 +603,23 @@ async def execute_order_refund(
                 db.add(_Notif(
                     user_id=str(_oid),
                     title=f"{kind_label} issued for Order #{order.id}",
-                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}.",
+                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}. Ref: {refund_id}.",
                     notifications_type=_NT.PAYMENT,
-                    reference_id=f"REFUND_OPERATOR_{order.id}",
+                    reference_id=f"REFUND_OPERATOR_{order.id}_{refund_id}",
                     created_at=now,
                 ))
             for _aid in await get_admin_ids(db):
                 db.add(_Notif(
                     user_id=str(_aid),
                     title=f"{kind_label} issued for Order #{order.id}",
-                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}.",
+                    message=f"{kind_label} of {amt} issued for order #{order.id} ({initiated_by}). Reason: {reason}. Ref: {refund_id}.",
                     notifications_type=_NT.PAYMENT,
-                    reference_id=f"REFUND_ADMIN_{order.id}",
+                    reference_id=f"REFUND_ADMIN_{order.id}_{refund_id}",
                     created_at=now,
                 ))
     except Exception as _e:
         print(f"[NOTIFY] Failed to send refund notification: {_e}")
-    return now
+    return now, refund_id
 
 
 async def send_refund_confirmation_email(
@@ -664,8 +698,8 @@ async def refund_order(
         )
     
     try:
-        now = await execute_order_refund(
-            db, order, refund_amount, body.reason, initiated_by="Admin",
+        now, refund_id = await execute_order_refund(
+            db, order, refund_amount, body.reason, initiated_by=f"Admin:{user.id}",
             refund_type=body.refund_type,
         )
         await db.commit()
@@ -675,13 +709,18 @@ async def refund_order(
         )
 
         return RefundResponse(
-            message=f"Refund of {int(refund_amount):,} VND recorded. Please manually transfer to customer's bank account: {order.payment_account_name or 'N/A'} - {order.payment_account_number or 'N/A'} (Bank BIN: {order.payment_bin or 'N/A'}).",
+            message=f"Refund of {int(refund_amount):,} VND recorded. Please manually transfer to customer bank account.",
             order_id=order_id,
+            refund_id=refund_id,
+            refund_status="COMPLETED",
             refund_amount=refund_amount,
             refund_reason=body.reason,
             refund_at=now,
+            payment_account_name=order.payment_account_name,
+            payment_account_number=order.payment_account_number,
+            payment_bin=order.payment_bin,
         )
-        
+
     except Exception as e:
         import traceback
         print(f"[REFUND ERROR] {traceback.format_exc()}")
@@ -767,58 +806,43 @@ async def get_transactions(
 
 @router.get(
     "/refunds",
-    summary="Admin xem danh sách toàn bộ hoàn tiền",
+    summary="Admin xem danh sách toàn bộ hoàn tiền (mỗi lần refund có refund_id riêng)",
 )
 async def get_refunds(
     user: CurrentUser = Depends(allow_admin),
     db: AsyncSession = Depends(get_async_db),
 ):
     """
-    Danh sách toàn bộ giao dịch hoàn tiền trong hệ thống (Admin only).
-    Chỉ lấy Orders có refund_amount > 0.
+    Danh sách toàn bộ hoàn tiền từ activity_logs.
+    Mỗi lần refund có refund_id riêng — hỗ trợ partial refund nhiều lần.
     """
-    from app.modules.payments.schemas import RefundListResponse
-    from app.modules.missions.models import Mission, MissionStatus
-    from app.modules.missions.compensation_service import extract_mission_override_and_compensation
+    from app.modules.system.models import ActivityLog
 
-    result = await db.execute(
-        select(
-            Order.id,
-            Order.refund_amount,
-            Order.refund_reason,
-            Order.refund_status,
-            Order.refund_at,
-        ).where(Order.refund_amount > 0)
-    )
-    rows = result.all()
-
-    refund_order_ids = [r.id for r in rows]
-    mission_by_order: dict[str, Mission] = {}
-    if refund_order_ids:
-        m_res = await db.execute(
-            select(Mission)
-            .where(Mission.order_id.in_(refund_order_ids), Mission.status != MissionStatus.CANCELLED)
-            .order_by(Mission.id.desc())
+    logs_res = await db.execute(
+        select(ActivityLog)
+        .where(
+            ActivityLog.action == "ORDER_REFUND",
+            ActivityLog.resource_type == "order",
         )
-        for m in m_res.scalars().all():
-            if m.order_id and m.order_id not in mission_by_order:
-                mission_by_order[m.order_id] = m
+        .order_by(ActivityLog.created_at.desc())
+    )
+    logs = logs_res.scalars().all()
 
     refunds = []
-    for r in rows:
-        m_obj = mission_by_order.get(r.id)
-        comp_meta = extract_mission_override_and_compensation(m_obj) if m_obj else {}
-        has_meta = bool(comp_meta.get("route_override") or comp_meta.get("late_delivery_compensation"))
-        refunds.append(
-            RefundListResponse(
-                refund_id=r.id,
-                order_id=r.id,
-                refund_amount=r.refund_amount or 0,
-                reason=r.refund_reason or "N/A",
-                status=r.refund_status.value if hasattr(r.refund_status, "value") else (r.refund_status or "PENDING"),
-                processed_at=r.refund_at,
-                late_delivery_info=comp_meta if has_meta else None,
-            )
-        )
-
+    for log in logs:
+        d = log.details_json or {}
+        refunds.append({
+            "refund_id": d.get("refund_id", f"REF-{log.id}"),
+            "order_id": d.get("order_id") or log.resource_id,
+            "refund_amount": d.get("refund_amount", 0),
+            "refund_type": d.get("refund_type"),
+            "refund_reason": d.get("refund_reason") or log.description,
+            "refund_status": d.get("refund_status", "COMPLETED"),
+            "is_full_refund": d.get("is_full_refund", False),
+            "payment_account_name": d.get("payment_account_name"),
+            "payment_account_number": d.get("payment_account_number"),
+            "payment_bin": d.get("payment_bin"),
+            "initiated_by": d.get("initiated_by"),
+            "refund_at": d.get("refund_at") or (log.created_at.isoformat() if log.created_at else None),
+        })
     return refunds
