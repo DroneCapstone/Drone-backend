@@ -823,8 +823,10 @@ async def get_refunds(
     """
     Danh sách toàn bộ hoàn tiền từ activity_logs.
     Mỗi lần refund có refund_id riêng — hỗ trợ partial refund nhiều lần.
+    Trả thêm: paid_at, customer_name, payment_id (payment_order_code).
     """
     from app.modules.system.models import ActivityLog
+    from app.modules.auth.models import User as UserModel
 
     logs_res = await db.execute(
         select(ActivityLog)
@@ -836,12 +838,39 @@ async def get_refunds(
     )
     logs = logs_res.scalars().all()
 
+    # Lấy order_ids để enrich
+    order_ids = list({log.resource_id for log in logs if log.resource_id})
+    order_map = {}
+    customer_ids = set()
+    if order_ids:
+        orders = (await db.execute(
+            select(Order).where(Order.id.in_(order_ids))
+        )).scalars().all()
+        for o in orders:
+            order_map[o.id] = o
+            if o.customer_id:
+                customer_ids.add(str(o.customer_id))
+
+    # Lấy customer names
+    customer_map = {}
+    if customer_ids:
+        users = (await db.execute(
+            select(UserModel).where(UserModel.id.in_(list(customer_ids)))
+        )).scalars().all()
+        for u in users:
+            customer_map[str(u.id)] = u.full_name
+
     refunds = []
     for log in logs:
         d = log.details_json or {}
+        order = order_map.get(log.resource_id or "")
+        customer_name = customer_map.get(str(order.customer_id)) if order and order.customer_id else None
         refunds.append({
             "refund_id": d.get("refund_id", f"REF-{log.id}"),
             "order_id": d.get("order_id") or log.resource_id,
+            "payment_id": order.payment_order_code if order else None,
+            "customer_name": customer_name,
+            "paid_at": order.paid_at.isoformat() if order and order.paid_at else None,
             "refund_amount": d.get("refund_amount", 0),
             "refund_type": d.get("refund_type"),
             "refund_reason": d.get("refund_reason") or log.description,
