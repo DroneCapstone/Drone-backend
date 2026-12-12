@@ -2595,6 +2595,7 @@ async def confirm_relay_arrival(
                 action="DRONE_CHECKIN_RELAY",
                 user_id=str(user.id),
                 user_email=user.email,
+                role=user.role.value,
                 description=f"Drone check-in at relay hub #{relay_hub_id} for leg #{current_leg.id}",
                 status="success",
                 details_json={
@@ -3260,6 +3261,7 @@ async def dispatch_drone(
                 action="DRONE_CHECKOUT_RELAY",
                 user_id=str(user.id),
                 user_email=user.email,
+                role=user.role.value,
                 description=f"Drone check-out at relay hub leg #{next_leg.id} dispatch",
                 status="success",
                 details_json={

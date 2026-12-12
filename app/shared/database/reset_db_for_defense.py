@@ -2718,6 +2718,29 @@ def _run_demo_stabilize(conn, now_vn: dt.datetime) -> dict[str, Any]:
         seeded_cancelled_ids.append(oid)
     stats["seeded_cancelled_orders"] = seeded_cancelled_ids
 
+    # ── 6b. Đảm bảo mọi đơn PAID đều có payment_order_code duy nhất để Admin refund được ──
+    missing_poc_rows = conn.execute(
+        text("""
+            SELECT id FROM orders
+            WHERE payment_status = 'PAID' AND payment_order_code IS NULL
+            ORDER BY created_at ASC, id ASC
+        """)
+    ).fetchall()
+    if missing_poc_rows:
+        max_poc = conn.execute(
+            text("SELECT COALESCE(MAX(payment_order_code), 9000000) FROM orders WHERE payment_order_code IS NOT NULL")
+        ).scalar()
+        next_poc = max(int(max_poc or 9000000), 9000000) + 1
+        backfilled_pocs = []
+        for (oid_missing,) in missing_poc_rows:
+            conn.execute(
+                text("UPDATE orders SET payment_order_code = :poc WHERE id = :oid"),
+                {"poc": next_poc, "oid": oid_missing},
+            )
+            backfilled_pocs.append({"order_id": oid_missing, "payment_order_code": next_poc})
+            next_poc += 1
+        stats["backfilled_payment_order_codes"] = len(backfilled_pocs)
+
     # ── 7. Bật cờ Incident cho chuyến bay demo đầu tiên sau khi clear ─────────
     arm_id = _arm_first_flight_incident_flag(conn, mode="demo-stabilize")
     stats["armed_first_flight_incident_log_id"] = arm_id

@@ -134,8 +134,18 @@ async def delete_my_account(
     invalidate_route_analysis_cache()
 
     # 4. Ghi audit log
-    from app.modules.system.service import log_action
-    await log_action(db, user.id, "SELF_DELETE", "users", {"email": user.email})
+    from app.modules.system.service import log_activity
+    await log_activity(
+        db,
+        action="SELF_DELETE",
+        user_id=user.id,
+        user_email=user.email,
+        role=current_user.role.value,
+        resource_type="users",
+        resource_id=user.id,
+        description=f"User self-deactivated account: {user.email}",
+        details={"email": user.email},
+    )
 
     return {
         "success": True,

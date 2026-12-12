@@ -7,7 +7,7 @@ from app.database.db import get_async_db
 from app.modules.auth.service import get_user_by_id, get_user_by_email, hash_password
 from app.modules.auth.models import User, ROLE_NAME_TO_ID
 from app.modules.users.schemas import ProfileResponse, UserCreate, UserAdminUpdate
-from app.shared.dependencies import RoleChecker, invalidate_user_auth_cache
+from app.shared.dependencies import RoleChecker, CurrentUser, invalidate_user_auth_cache
 from app.shared.roles import UserRole
 
 router = APIRouter(
@@ -116,7 +116,11 @@ async def update_user(
     return user
 
 @router.delete("/{user_id}")
-async def delete_user(user_id: str, db: AsyncSession = Depends(get_async_db)):
+async def delete_user(
+    user_id: str,
+    admin: CurrentUser = Depends(RoleChecker([UserRole.ADMIN])),
+    db: AsyncSession = Depends(get_async_db),
+):
     """
     Xóa mềm (Soft Delete) tài khoản người dùng khỏi hệ thống.
     
@@ -136,8 +140,18 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_async_db)):
     from app.modules.missions.bundle_service import invalidate_route_analysis_cache
     invalidate_route_analysis_cache()
 
-    from app.modules.system.service import log_action
-    await log_action(db, user.id, "ADMIN_SOFT_DELETE", "users", {"email": user.email})
+    from app.modules.system.service import log_activity
+    await log_activity(
+        db,
+        action="ADMIN_SOFT_DELETE",
+        user_id=admin.id,
+        user_email=admin.email,
+        role=admin.role.value,
+        resource_type="users",
+        resource_id=user.id,
+        description=f"Deactivated user account: {user.email} ({user.full_name})",
+        details={"target_user_id": user.id, "email": user.email, "full_name": user.full_name},
+    )
 
     return {
         "success": True,
@@ -147,7 +161,11 @@ async def delete_user(user_id: str, db: AsyncSession = Depends(get_async_db)):
     }
 
 @router.patch("/{user_id}/restore", response_model=ProfileResponse)
-async def restore_user(user_id: str, db: AsyncSession = Depends(get_async_db)):
+async def restore_user(
+    user_id: str,
+    admin: CurrentUser = Depends(RoleChecker([UserRole.ADMIN])),
+    db: AsyncSession = Depends(get_async_db),
+):
     """
     Khôi phục tài khoản người dùng đã bị xóa/vô hiệu hóa (Restore Account).
     
@@ -177,7 +195,17 @@ async def restore_user(user_id: str, db: AsyncSession = Depends(get_async_db)):
     from app.modules.missions.bundle_service import invalidate_route_analysis_cache
     invalidate_route_analysis_cache()
 
-    from app.modules.system.service import log_action
-    await log_action(db, user.id, "ADMIN_RESTORE", "users", {"email": user.email})
+    from app.modules.system.service import log_activity
+    await log_activity(
+        db,
+        action="ADMIN_RESTORE",
+        user_id=admin.id,
+        user_email=admin.email,
+        role=admin.role.value,
+        resource_type="users",
+        resource_id=user.id,
+        description=f"Restored user account: {user.email} ({user.full_name})",
+        details={"target_user_id": user.id, "email": user.email, "full_name": user.full_name},
+    )
 
     return user

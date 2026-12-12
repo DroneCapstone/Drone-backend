@@ -74,16 +74,28 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_async_d
         await db.flush()
         
         await log_activity(
-            db, action="ARCHIVE_OLD_ACCOUNT", user_id=old_id,
-            resource_type="users", resource_id=old_id,
+            db,
+            action="ARCHIVE_OLD_ACCOUNT",
+            user_id=old_id,
+            user_email=old_email,
+            role=existing_user.role.value if hasattr(existing_user, "role") and existing_user.role else "Customer",
+            resource_type="users",
+            resource_id=old_id,
             description=f"Archived old account {old_email} for re-registration",
-            details={"old_email": old_email, "archived_email": archived_email}
+            details={"old_email": old_email, "archived_email": archived_email},
         )
 
     user = await service.register_user(db, body.email, body.full_name, body.password)
-    await log_activity(db, action="REGISTER", user_id=user.id, user_email=user.email,
-                       resource_type="users", resource_id=user.id,
-                       description=f"Registered new account: {user.email}")
+    await log_activity(
+        db,
+        action="REGISTER",
+        user_id=user.id,
+        user_email=user.email,
+        role=user.role.value if hasattr(user, "role") and user.role else "Customer",
+        resource_type="users",
+        resource_id=user.id,
+        description=f"Registered new account: {user.email}",
+    )
     return user
 
 
@@ -211,9 +223,16 @@ async def change_password(body: ChangePasswordRequest, db: AsyncSession = Depend
     db.add(current_user)
     await db.commit()
     
-    await log_activity(db, action="PASSWORD_CHANGED", user_id=current_user.id, user_email=current_user.email,
-                       resource_type="users", resource_id=current_user.id,
-                       description=f"Password changed successfully: {current_user.email}")
+    await log_activity(
+        db,
+        action="PASSWORD_CHANGED",
+        user_id=current_user.id,
+        user_email=current_user.email,
+        role=user.role.value,
+        resource_type="users",
+        resource_id=current_user.id,
+        description=f"Password changed successfully: {current_user.email}",
+    )
     return {"message": "Password changed successfully"}
 
 

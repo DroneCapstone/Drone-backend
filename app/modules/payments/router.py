@@ -549,6 +549,7 @@ async def execute_order_refund(
     from app.modules.system.models import ActivityLog
 
     now = get_vn_naive_datetime()
+    is_full = refund_amount >= float(order.delivery_fee or 0)
     # Business Rule: luôn set REFUNDED sau khi refund (bất kể partial hay full)
     # Mỗi order chỉ được refund 1 lần duy nhất
     order.payment_status = PaymentStatus.REFUNDED
