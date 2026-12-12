@@ -453,7 +453,7 @@ async def run_pickup_reminder_watcher(db: AsyncSession):
                             hub_name=_hub.name if _hub else None,
                             frontend_url=_settings.FRONTEND_URL,
                             hub=_hub_info(_hub),
-                            arrived_at=arrived_at.strftime('%H:%M %d/%m/%Y'),
+                            arrived_at=mission.arrived_at.strftime('%H:%M %d/%m/%Y') if mission.arrived_at else None,
                             reminder=True,
                             receiver_name=_ord.receiver_name,
                             receiver_phone=_ord.receiver_phone,
