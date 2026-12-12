@@ -3886,7 +3886,12 @@ async def compute_mission_routes_internal(
                 i for i in feasible_indices
                 if not (routes_schemas[i].weather and routes_schemas[i].weather.is_bad_weather)
             ]
-            candidate_indices = safe_indices if safe_indices else feasible_indices
+            # Với đơn EXPRESS (pref_mode == "FAST"), luôn ưu tiên tuyến Express Fast khả thi
+            # (vẫn hiển thị cảnh báo thời tiết trên thẻ tuyến nếu có) để không bị đảo tuyến khi gió giật chênh lệch nhẹ theo độ cao/khu vực.
+            if pref_mode == "FAST":
+                candidate_indices = feasible_indices
+            else:
+                candidate_indices = safe_indices if safe_indices else feasible_indices
 
             def _score_route(i: int):
                 s_item = routes_schemas[i]

@@ -556,7 +556,7 @@ def evaluate_weather_safety(weather: Optional[WeatherData], altitude_m: float = 
     if eff_wind >= 8.0:
         alt_note = f" at {int(altitude_m)}m altitude" if altitude_m >= 60.0 else ""
         warnings.append(f"Strong wind {eff_wind:.1f} m/s{alt_note} (>= 8.0 m/s safety threshold)")
-    if eff_gust >= 11.0:
+    if eff_gust >= 14.0:
         warnings.append(f"Wind gusts {eff_gust:.1f} m/s")
     if precip >= 2.0:
         warnings.append(f"Heavy rain {precip:.1f} mm")
