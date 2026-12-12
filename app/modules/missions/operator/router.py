@@ -3882,32 +3882,32 @@ async def compute_mission_routes_internal(
         best_idx = None
         unfiltered_best_idx = None
         if feasible_indices:
-            safe_indices = [
-                i for i in feasible_indices
-                if not (routes_schemas[i].weather and routes_schemas[i].weather.is_bad_weather)
-            ]
-            # Với đơn EXPRESS (pref_mode == "FAST"), luôn ưu tiên tuyến Express Fast khả thi
-            # (vẫn hiển thị cảnh báo thời tiết trên thẻ tuyến nếu có) để không bị đảo tuyến khi gió giật chênh lệch nhẹ theo độ cao/khu vực.
-            if pref_mode == "FAST":
-                candidate_indices = feasible_indices
-            else:
-                candidate_indices = safe_indices if safe_indices else feasible_indices
-
             def _score_route(i: int):
                 s_item = routes_schemas[i]
+                d_item = raw_data_list[i]
                 # Tuyến 3 (DETOUR/SAFE/DISPATCH) chỉ được recommend khi các tuyến chính (ENG/FAST)
-                # vi phạm 1 trong 2 điều kiện an toàn: (1) thiếu pin/dự phòng <20%, hoặc (2) thời tiết xấu.
+                # không khả thi (thiếu pin/dự phòng <20% hoặc hết kho pin).
                 is_contingency = (
                     1
                     if ("DETOUR" in s_item.routeId or "SAFE" in s_item.routeId or "DISPATCH" in s_item.routeId)
                     else 0
                 )
+                # Ưu tiên loại giao hàng trước thời tiết:
+                # - EXPRESS (pref_mode == "FAST") -> luôn ưu tiên tuyến FAST nếu khả thi
+                # - NORMAL / SCHEDULED (pref_mode == "ECO") -> luôn ưu tiên tuyến ENG (hoặc thẻ gộp Express & Energy Saver) nếu khả thi
                 if pref_mode == "FAST":
-                    return (is_contingency, s_item.predictedDurationMin, s_item.predictedEnergyWh)
-                return (is_contingency, s_item.predictedEnergyWh, s_item.predictedDurationMin)
+                    mode_mismatch = 0 if "FAST" in s_item.routeId else 1
+                    is_bad_w = 1 if (s_item.weather and s_item.weather.is_bad_weather) else 0
+                    return (is_contingency, mode_mismatch, is_bad_w, s_item.predictedDurationMin, s_item.predictedEnergyWh)
+                is_eco_match = ("ENG" in s_item.routeId) or (
+                    "FAST" in s_item.routeId and bool(d_item.get("_merged_fast_eco"))
+                )
+                mode_mismatch = 0 if is_eco_match else 1
+                is_bad_w = 1 if (s_item.weather and s_item.weather.is_bad_weather) else 0
+                return (is_contingency, mode_mismatch, is_bad_w, s_item.predictedEnergyWh, s_item.predictedDurationMin)
 
-            unfiltered_best_idx = min(feasible_indices, key=_score_route)
-            best_idx = min(candidate_indices, key=_score_route)
+            best_idx = min(feasible_indices, key=_score_route)
+            unfiltered_best_idx = best_idx
 
         weather_avoided_note = ""
         if best_idx is not None and unfiltered_best_idx is not None and best_idx != unfiltered_best_idx:
