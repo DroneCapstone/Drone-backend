@@ -1302,7 +1302,16 @@ async def simulate_mission_flight(mission_id: str) -> None:
                 total_legs_cnt = await db.scalar(
                     select(func.count(MissionLeg.id)).where(MissionLeg.mission_id == mission_id)
                 ) or 1
-                planned_leg_energy_wh = float(ai_pred.estimated_energy_wh) / float(total_legs_cnt)
+                total_est_wh = float(ai_pred.estimated_energy_wh)
+                if total_legs_cnt <= 1:
+                    planned_leg_energy_wh = total_est_wh
+                else:
+                    total_dist_m = float(mission.distance_m or 0.0)
+                    if total_dist_m > 0 and dist_m > 0:
+                        leg_ratio = min(1.0, max(0.05, float(dist_m) / total_dist_m))
+                        planned_leg_energy_wh = total_est_wh * leg_ratio
+                    else:
+                        planned_leg_energy_wh = total_est_wh / float(total_legs_cnt)
 
             if not planned_leg_energy_wh or planned_leg_energy_wh <= 0:
                 from app.modules.ai_predictions.service import predict_flight_energy
