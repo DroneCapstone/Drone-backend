@@ -1227,14 +1227,18 @@ async def get_admin_flight_detail(
         
         # Lấy MissionLegs
         from app.modules.missions.models import MissionLeg, Incident
+        from app.modules.missions.bundle_service import extract_leg_battery_snapshots
+        leg_snaps = extract_leg_battery_snapshots(mission)
         legs_res = await db.execute(
             select(MissionLeg).where(MissionLeg.mission_id == mission.id).order_by(MissionLeg.sequence_no)
         )
         legs_data = []
-        for leg in legs_res.scalars().all():
+        all_legs_list = legs_res.scalars().all()
+        for leg in all_legs_list:
             leg_bat = await db.get(Battery, leg.battery_id) if leg.battery_id else None
             lh1 = await db.get(Hub, leg.from_hub_id) if leg.from_hub_id else None
             lh2 = await db.get(Hub, leg.to_hub_id) if leg.to_hub_id else None
+            snap = leg_snaps.get(int(leg.sequence_no)) or {} if leg.sequence_no is not None else {}
             legs_data.append({
                 "leg_id": leg.id,
                 "sequence_no": leg.sequence_no,
@@ -1244,10 +1248,24 @@ async def get_admin_flight_detail(
                 "to_hub_name": lh2.name if lh2 else None,
                 "battery_id": leg.battery_id,
                 "battery_code": leg_bat.serial_number if leg_bat else None,
+                "start_battery_pct": snap.get("start_charge_pct"),
+                "end_battery_pct": snap.get("end_charge_pct"),
                 "status": leg.status.value if hasattr(leg.status, "value") else str(leg.status) if leg.status else None,
                 "started_at": leg.started_at.isoformat() if leg.started_at else None,
                 "completed_at": leg.completed_at.isoformat() if leg.completed_at else None,
             })
+
+        last_leg_snap = (
+            leg_snaps.get(int(all_legs_list[-1].sequence_no)) or {}
+            if all_legs_list and all_legs_list[-1].sequence_no is not None
+            else {}
+        )
+        frozen_arrival_pct = (
+            mission.battery_charge_at_arrival
+            if mission.battery_charge_at_arrival is not None
+            else last_leg_snap.get("end_charge_pct")
+        )
+        is_mission_finished = st_val in ("MISSION_COMPLETED", "ARRIVAL_COMPLETED", "COMPLETED", "INCIDENT_RETURN", "CANCELLED")
 
         # Lấy Incidents
         inc_res = await db.execute(
@@ -1280,7 +1298,11 @@ async def get_admin_flight_detail(
             "status": st_val,
             "battery_id": mission.battery_id,
             "battery_model": battery.battery_model if battery else None,
-            "battery_charge_pct": battery.charge_level_pct if battery else None,
+            "battery_charge_pct": (
+                frozen_arrival_pct
+                if (is_mission_finished and frozen_arrival_pct is not None)
+                else (battery.charge_level_pct if battery else None)
+            ),
             "payload_weight_kg": mission.payload_weight,
             "legs": legs_data,
             "legs_count": len(legs_data),
@@ -1797,23 +1819,62 @@ async def get_admin_drone_battery_history(
             hub_map[h.id] = h.name
 
     # ── 6. Build response ─────────────────────────────────────────────────────
+    from app.modules.missions.bundle_service import extract_leg_battery_snapshots
     history = []
 
     for mission in missions:
         legs = legs_by_mission.get(str(mission.id), [])
         swaps = swap_logs_by_mission.get(str(mission.id), [])
+        leg_snaps = extract_leg_battery_snapshots(mission)
 
         if legs:
-            # Multi-leg mission: ghi nhận từng leg
+            # Multi-leg mission: ghi nhận từng leg (ưu tiên snapshot lịch sử khóa cứng trong checkpoints_json)
             for leg in legs:
                 bat_id = leg.battery_id or mission.battery_id
                 bat = battery_map.get(bat_id) if bat_id else None
+                snap = leg_snaps.get(int(leg.sequence_no)) or {} if leg.sequence_no is not None else {}
 
-                # Tìm swap log tương ứng với leg này (nếu có)
+                # Tìm swap log tương ứng với leg này (khớp theo leg_id, installed_battery_id, hoặc hub_id)
                 leg_swap = next(
-                    (s for s in swaps if (s.details_json or {}).get("leg_id") == leg.id), None
+                    (
+                        s for s in swaps
+                        if (s.details_json or {}).get("leg_id") == leg.id
+                        or (bat_id and (s.details_json or {}).get("installed_battery_id") == bat_id)
+                        or (leg.sequence_no > 1 and leg.from_hub_id and (s.details_json or {}).get("hub_id") == leg.from_hub_id)
+                    ),
+                    None,
                 )
                 d = leg_swap.details_json if leg_swap else {}
+
+                snap_start = snap.get("start_charge_pct")
+                snap_end = snap.get("end_charge_pct")
+                swap_after = d.get("battery_pct_after")
+                leg_st = str(leg.status.value if hasattr(leg.status, "value") else leg.status or "").upper()
+                is_leg_done = (leg.completed_at is not None) or (leg_st == "COMPLETED")
+
+                actual_start_pct = (
+                    snap_start
+                    if snap_start is not None
+                    else (swap_after if swap_after is not None else tel_start_map.get(str(mission.id)))
+                )
+                begin_pct = (
+                    snap_start
+                    if snap_start is not None
+                    else (
+                        swap_after
+                        if swap_after is not None
+                        else (
+                            actual_start_pct
+                            if actual_start_pct is not None
+                            else (None if is_leg_done else (bat.charge_level_pct if bat else None))
+                        )
+                    )
+                )
+                end_pct = (
+                    snap_end
+                    if snap_end is not None
+                    else (mission.battery_charge_at_arrival if leg.sequence_no == len(legs) else None)
+                )
 
                 is_swap = leg.sequence_no > 1  # Leg 1 = install, leg > 1 = sau khi swap
                 history.append({
@@ -1829,20 +1890,43 @@ async def get_admin_drone_battery_history(
                     "installed_battery_id": bat_id,
                     "installed_battery_code": bat.serial_number if bat else None,
                     "removed_battery_id": d.get("removed_battery_id"),
-                    "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
-                    "actual_start_battery_pct": tel_start_map.get(str(mission.id)),
-                    "battery_pct_end": mission.battery_charge_at_arrival if leg.sequence_no == len(legs) else None,
+                    "battery_pct_begin": begin_pct,
+                    "actual_start_battery_pct": actual_start_pct,
+                    "battery_pct_end": end_pct,
                     "leg_started_at": leg.started_at.isoformat() if leg.started_at else None,
                     "leg_completed_at": leg.completed_at.isoformat() if leg.completed_at else None,
                     "technician_id": d.get("technician_id") or mission.arrival_confirmed_by,
                     "recorded_at": (leg.started_at or mission.departed_at or mission.start_time),
                 })
         else:
-            # Single-leg / no-leg mission: dùng mission.battery_id
+            # Single-leg / no-leg mission: dùng mission.battery_id + snapshot chặng 1 nếu có
             bat_id = mission.battery_id
             bat = battery_map.get(bat_id) if bat_id else None
             swap = swaps[0] if swaps else None
             d = swap.details_json if swap else {}
+            snap = leg_snaps.get(1) or {}
+            snap_start = snap.get("start_charge_pct")
+            snap_end = snap.get("end_charge_pct")
+            swap_after = d.get("battery_pct_after")
+            actual_start_pct = (
+                snap_start
+                if snap_start is not None
+                else (swap_after if swap_after is not None else tel_start_map.get(str(mission.id)))
+            )
+            begin_pct = (
+                snap_start
+                if snap_start is not None
+                else (
+                    swap_after
+                    if swap_after is not None
+                    else (
+                        actual_start_pct
+                        if actual_start_pct is not None
+                        else (None if mission.arrived_at else (bat.charge_level_pct if bat else None))
+                    )
+                )
+            )
+            end_pct = snap_end if snap_end is not None else mission.battery_charge_at_arrival
 
             history.append({
                 "action": "install",
@@ -1857,9 +1941,9 @@ async def get_admin_drone_battery_history(
                 "installed_battery_id": bat_id,
                 "installed_battery_code": bat.serial_number if bat else None,
                 "removed_battery_id": None,
-                "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
-                "actual_start_battery_pct": tel_start_map.get(str(mission.id)),
-                "battery_pct_end": mission.battery_charge_at_arrival,
+                "battery_pct_begin": begin_pct,
+                "actual_start_battery_pct": actual_start_pct,
+                "battery_pct_end": end_pct,
                 "leg_started_at": mission.departed_at.isoformat() if mission.departed_at else None,
                 "leg_completed_at": mission.arrived_at.isoformat() if mission.arrived_at else None,
                 "technician_id": d.get("technician_id") or mission.arrival_confirmed_by,
@@ -2474,17 +2558,47 @@ async def get_global_battery_history(
         for row in tel_start_res.all():
             tel_start_map[row[0]] = int(round(row[1]))
 
+    from app.modules.missions.bundle_service import extract_leg_battery_snapshots
     history = []
     for mission in missions:
         legs = legs_by_mission.get(str(mission.id), [])
         swaps = swap_map.get(str(mission.id), [])
+        leg_snaps = extract_leg_battery_snapshots(mission)
 
         def build_entry(bat_id, from_hub_id, to_hub_id, leg_id, seq_no, started_at, completed_at, is_swap, swap_log):
             d = swap_log.details_json if swap_log else {}
             tech_id = (swap_log.user_id if swap_log else None) or mission.arrival_confirmed_by
             bat = bat_map.get(bat_id) if bat_id else None
-            # actual_start_battery_pct: lấy từ telemetry đầu tiên của mission (cố định, không đổi dù pin được sạc/dùng lại)
-            actual_start_pct = tel_start_map.get(str(mission.id))
+            snap = leg_snaps.get(int(seq_no)) or {} if seq_no is not None else {}
+            snap_start = snap.get("start_charge_pct")
+            snap_end = snap.get("end_charge_pct")
+            swap_after = d.get("battery_pct_after")
+            is_done = completed_at is not None
+
+            # Ưu tiên snapshot cố định theo từng chặng trong checkpoints_json -> swap_log -> telemetry đầu mission
+            actual_start_pct = (
+                snap_start
+                if snap_start is not None
+                else (swap_after if swap_after is not None else tel_start_map.get(str(mission.id)))
+            )
+            begin_pct = (
+                snap_start
+                if snap_start is not None
+                else (
+                    swap_after
+                    if swap_after is not None
+                    else (
+                        actual_start_pct
+                        if actual_start_pct is not None
+                        else (None if is_done else (bat.charge_level_pct if bat else None))
+                    )
+                )
+            )
+            end_pct = (
+                snap_end
+                if snap_end is not None
+                else (mission.battery_charge_at_arrival if (not legs or seq_no == len(legs)) else None)
+            )
             return {
                 "action": "swap" if is_swap else "install",
                 "stage": "BATTERY_SWAPPED" if is_swap else "BATTERY_INSTALLED_ON_DRONE",
@@ -2501,9 +2615,9 @@ async def get_global_battery_history(
                 "installed_battery_code": bat.serial_number if bat else None,
                 "battery_model": bat.battery_model if bat else None,
                 "removed_battery_id": d.get("removed_battery_id"),
-                "battery_pct_begin": d.get("battery_pct_after") or (bat.charge_level_pct if bat else None),
-                "actual_start_battery_pct": actual_start_pct,  # % pin thực tế lúc cất cánh (từ telemetry, cố định lịch sử)
-                "battery_pct_end": mission.battery_charge_at_arrival if (not legs or seq_no == len(legs)) else None,
+                "battery_pct_begin": begin_pct,
+                "actual_start_battery_pct": actual_start_pct,  # % pin thực tế lúc cất cánh từng chặng (cố định lịch sử)
+                "battery_pct_end": end_pct,  # % pin thực tế lúc đáp từng chặng (cố định lịch sử)
                 "leg_started_at": started_at.isoformat() if started_at else None,
                 "leg_completed_at": completed_at.isoformat() if completed_at else None,
                 "technician_id": str(tech_id) if tech_id else None,
@@ -2514,9 +2628,18 @@ async def get_global_battery_history(
         if legs:
             for leg in legs:
                 is_swap = leg.sequence_no > 1
-                swap_log = next((s for s in swaps if (s.details_json or {}).get("leg_id") == leg.id), None)
+                leg_bat_id = leg.battery_id or mission.battery_id
+                swap_log = next(
+                    (
+                        s for s in swaps
+                        if (s.details_json or {}).get("leg_id") == leg.id
+                        or (leg_bat_id and (s.details_json or {}).get("installed_battery_id") == leg_bat_id)
+                        or (is_swap and leg.from_hub_id and (s.details_json or {}).get("hub_id") == leg.from_hub_id)
+                    ),
+                    None,
+                )
                 history.append(build_entry(
-                    leg.battery_id or mission.battery_id,
+                    leg_bat_id,
                     leg.from_hub_id, leg.to_hub_id,
                     leg.id, leg.sequence_no,
                     leg.started_at, leg.completed_at,
