@@ -1101,6 +1101,8 @@ async def _fly_incident_return(
     active_drone_id: str | None,
     battery_capacity_wh: float,
     current_battery_pct: float,
+    leg_start_battery_pct: float | None = None,
+    energy_before_divert_wh: float = 0.0,
 ) -> None:
     """Bay ngược về from_hub sau khi incident xảy ra."""
     total = len(waypoints)
@@ -1183,8 +1185,8 @@ async def _fly_incident_return(
                             battery_id=active_battery_id or leg.battery_id,
                             end_charge_pct=new_charge_pct,
                             capacity_wh=battery_capacity_wh,
-                            start_charge_pct=int(round(current_battery_pct)),
-                            energy_consumed_wh=energy_wh,
+                            start_charge_pct=int(round(leg_start_battery_pct if leg_start_battery_pct is not None else current_battery_pct)),
+                            energy_consumed_wh=round(float(energy_before_divert_wh or 0.0) + float(energy_wh or 0.0), 2),
                         )
                     except Exception:
                         pass
@@ -1457,7 +1459,12 @@ async def simulate_mission_flight(mission_id: str) -> None:
                 target_lat = target_hub.latitude if target_hub.latitude is not None else to_hub.latitude
                 target_lng = target_hub.longitude if target_hub.longitude is not None else to_hub.longitude
                 return_waypoints = _interpolate(lat, lng, target_lat, target_lng, max(5, (total_points - idx)))
-                await _fly_incident_return(mission_id, return_waypoints, target_hub, active_battery_id, active_drone_id, battery_capacity_wh, current_battery_pct)
+                await _fly_incident_return(
+                    mission_id, return_waypoints, target_hub, active_battery_id, active_drone_id,
+                    battery_capacity_wh, current_battery_pct,
+                    leg_start_battery_pct=initial_battery_pct,
+                    energy_before_divert_wh=energy_wh,
+                )
                 return
 
         # Fetch weather TRƯỚC khi mở DB session để không giữ DB connection trong lúc chờ Open-Meteo
@@ -1504,7 +1511,12 @@ async def simulate_mission_flight(mission_id: str) -> None:
                 if m_status == MissionStatus.INCIDENT_RETURN.value and m_arrived_at is None:
                     print(f"[SIMULATOR] Mission {mission_id} đã kích hoạt INCIDENT_RETURN, bắt đầu bay quay về trạm.")
                     return_waypoints = _interpolate(lat, lng, from_hub.latitude, from_hub.longitude, max(5, (total_points - idx)))
-                    await _fly_incident_return(mission_id, return_waypoints, from_hub, active_battery_id, active_drone_id, battery_capacity_wh, current_battery_pct)
+                    await _fly_incident_return(
+                    mission_id, return_waypoints, from_hub, active_battery_id, active_drone_id,
+                    battery_capacity_wh, current_battery_pct,
+                    leg_start_battery_pct=initial_battery_pct,
+                    energy_before_divert_wh=energy_wh,
+                )
                     return
                 elif m_status != MissionStatus.FLYING.value:
                     print(f"[SIMULATOR] Mission {mission_id} không còn FLYING ({m_status}), dừng simulator.")

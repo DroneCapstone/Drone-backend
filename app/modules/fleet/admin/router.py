@@ -1852,22 +1852,24 @@ async def get_admin_drone_battery_history(
                 leg_st = str(leg.status.value if hasattr(leg.status, "value") else leg.status or "").upper()
                 is_leg_done = (leg.completed_at is not None) or (leg_st == "COMPLETED")
 
+                is_swap = leg.sequence_no > 1  # Leg 1 = install, leg > 1 = sau khi swap
+                preferred_start_pct = (
+                    swap_after
+                    if (is_swap and swap_after is not None)
+                    else (snap_start if snap_start is not None else swap_after)
+                )
                 actual_start_pct = (
-                    snap_start
-                    if snap_start is not None
-                    else (swap_after if swap_after is not None else tel_start_map.get(str(mission.id)))
+                    preferred_start_pct
+                    if preferred_start_pct is not None
+                    else tel_start_map.get(str(mission.id))
                 )
                 begin_pct = (
-                    snap_start
-                    if snap_start is not None
+                    preferred_start_pct
+                    if preferred_start_pct is not None
                     else (
-                        swap_after
-                        if swap_after is not None
-                        else (
-                            actual_start_pct
-                            if actual_start_pct is not None
-                            else (None if is_leg_done else (bat.charge_level_pct if bat else None))
-                        )
+                        actual_start_pct
+                        if actual_start_pct is not None
+                        else (None if is_leg_done else (bat.charge_level_pct if bat else None))
                     )
                 )
                 end_pct = (
@@ -1875,8 +1877,6 @@ async def get_admin_drone_battery_history(
                     if snap_end is not None
                     else (mission.battery_charge_at_arrival if leg.sequence_no == len(legs) else None)
                 )
-
-                is_swap = leg.sequence_no > 1  # Leg 1 = install, leg > 1 = sau khi swap
                 history.append({
                     "action": "swap" if is_swap else "install",
                     "stage": "BATTERY_SWAPPED" if is_swap else "BATTERY_INSTALLED_ON_DRONE",
@@ -2575,23 +2575,24 @@ async def get_global_battery_history(
             swap_after = d.get("battery_pct_after")
             is_done = completed_at is not None
 
-            # Ưu tiên snapshot cố định theo từng chặng trong checkpoints_json -> swap_log -> telemetry đầu mission
+            # Ưu tiên % pin lúc swap thật (cho chặng relay) -> snapshot cố định theo từng chặng -> telemetry đầu mission
+            preferred_start_pct = (
+                swap_after
+                if (is_swap and swap_after is not None)
+                else (snap_start if snap_start is not None else swap_after)
+            )
             actual_start_pct = (
-                snap_start
-                if snap_start is not None
-                else (swap_after if swap_after is not None else tel_start_map.get(str(mission.id)))
+                preferred_start_pct
+                if preferred_start_pct is not None
+                else tel_start_map.get(str(mission.id))
             )
             begin_pct = (
-                snap_start
-                if snap_start is not None
+                preferred_start_pct
+                if preferred_start_pct is not None
                 else (
-                    swap_after
-                    if swap_after is not None
-                    else (
-                        actual_start_pct
-                        if actual_start_pct is not None
-                        else (None if is_done else (bat.charge_level_pct if bat else None))
-                    )
+                    actual_start_pct
+                    if actual_start_pct is not None
+                    else (None if is_done else (bat.charge_level_pct if bat else None))
                 )
             )
             end_pct = (
